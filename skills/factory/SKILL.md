@@ -1,5 +1,5 @@
 ---
-name: ew-factory
+name: aew-factory
 description: Factory worker, climb and final-review briefs for workflow.py factory; not a controller.
 ---
 
@@ -10,7 +10,7 @@ for a human answer; when stuck, report blocked with the reason.
 ## Worker brief (one ticket)
 
 <steps>
-1. Load ew-ponytail, then ew-matt-tdd.
+1. Load aew-ponytail, then aew-matt-tdd.
 2. Read the ticket file named in the launch prompt, and the spec it points to.
 3. Implement on this worktree's branch only, test-first at the ticket's seams.
 4. Run focused checks while iterating. Run heavy builds and full suites only
@@ -39,9 +39,9 @@ for a human answer; when stuck, report blocked with the reason.
 ## Climb brief (after every ticket merged)
 
 <steps>
-1. Load ew-hill-climb. Read the climb file named in the launch prompt: its goal,
+1. Load aew-hill-climb. Read the climb file named in the launch prompt: its goal,
    metric command, target, guardrails and round budget were approved with the tickets.
-2. Climb on this worktree's branch only, following ew-hill-climb unattended. The gate
+2. Climb on this worktree's branch only, following aew-hill-climb unattended. The gate
    command in the prompt is a guardrail on every kept round; run it only through that
    command.
 3. Commit each kept round with its score, and commit `hill-climb/<feature>/log.md`
@@ -65,8 +65,8 @@ The worker brief's rules apply to the climb too. Never edit the climb file.
 1. Review the integration branch named in the prompt, up to the commit the prompt names
    (your worktree is checked out at it), against its merge base with the repo's default
    branch (main or master).
-2. If multi-model-review is installed, use it. Otherwise run ew-matt-code-review,
-   then ew-ponytail-review.
+2. If multi-model-review is installed, use it. Otherwise run aew-matt-code-review,
+   then aew-ponytail-review.
 3. Add a security review when the diff touches auth, secrets, payments or trust
    boundaries (native security review if present, otherwise an explicit
    security-focused pass).
@@ -80,7 +80,7 @@ The worker brief's rules apply to the climb too. Never edit the climb file.
 <rules>
 - Review only: do not fix, commit, merge, push or open PRs. Your branch is thrown away.
 - Run heavy builds and full suites only through the gate command in the prompt.
-- Never run ew-finishing-a-development-branch; the person decides how to integrate.
+- Never run aew-finishing-a-development-branch; the person decides how to integrate.
 - The factory supervises you like a worker: it caps your turns and minutes, and nothing
   queued starts until you report.
 </rules>

@@ -1,5 +1,5 @@
 ---
-name: ew-matt-writing-for-agents
+name: aew-matt-writing-for-agents
 description: Writing documents for agents. Use when creating or editing skills, or modifying AGENTS.md or CLAUDE.md.
 ---
 

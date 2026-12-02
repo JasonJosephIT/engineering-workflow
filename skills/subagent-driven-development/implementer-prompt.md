@@ -24,8 +24,8 @@ Subagent (general-purpose):
 
     ## Before You Begin
 
-    Load the `ew-ponytail` skill first, then
-    `ew-matt-tdd`. Write the simplest code that passes the test:
+    Load the `aew-ponytail` skill first, then
+    `aew-matt-tdd`. Write the simplest code that passes the test:
     stdlib/native before dependencies, no speculative abstractions.
 
     If you have questions about:
@@ -40,7 +40,7 @@ Subagent (general-purpose):
 
     Once you're clear on requirements:
     1. Implement exactly what the task specifies
-    2. Write tests first (TDD, per `ew-matt-tdd`)
+    2. Write tests first (TDD, per `aew-matt-tdd`)
     3. Verify implementation works
     4. Commit your work
     5. Self-review (see below)

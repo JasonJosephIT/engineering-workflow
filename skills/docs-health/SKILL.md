@@ -1,5 +1,5 @@
 ---
-name: ew-docs-health
+name: aew-docs-health
 description: Check engineering glossary, ADR, tracker and graph freshness, or refresh an existing Graphify graph when requested.
 ---
 

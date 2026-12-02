@@ -1,5 +1,5 @@
 ---
-name: ew-matt-retro
+name: aew-matt-retro
 description: "Conduct a retrospective on a coding session."
 disable-model-invocation: true
 ---

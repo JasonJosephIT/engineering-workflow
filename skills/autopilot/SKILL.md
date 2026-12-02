@@ -1,5 +1,5 @@
 ---
-name: ew-autopilot
+name: aew-autopilot
 description: Persist an explicitly requested engineering goal and continue approved work with a bounded retry budget. Use when the user requests autopilot or sustained execution.
 ---
 

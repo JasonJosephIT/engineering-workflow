@@ -1,5 +1,5 @@
 ---
-name: ew-subagent-driven-development
+name: aew-subagent-driven-development
 description: Use when building from /to-tickets build tickets (or another task list with blocking edges) in the current session - fresh implementer subagent per ticket, task review after each, whole-branch review at the end
 ---
 
@@ -90,8 +90,8 @@ conflicts that only emerge from implementation.
 **House rule (overrides the implementer guidance below):** implementer and fix
 subagents run on `sonnet` for mechanical tickets (1-2 files, complete spec,
 no design judgment) and on `opus` for every other ticket (multi-file,
-integration, judgment). A fix round reuses the ticket's model. They load `ew-ponytail` first, then
-`ew-matt-tdd`: simplest code that passes the test, stdlib/native
+integration, judgment). A fix round reuses the ticket's model. They load `aew-ponytail` first, then
+`aew-matt-tdd`: simplest code that passes the test, stdlib/native
 before deps, no speculative abstractions. The guidance below still applies to
 reviewers.
 
@@ -345,7 +345,7 @@ a ledger file, not only in todos.
 
 - [implementer-prompt.md](implementer-prompt.md) - Dispatch implementer subagent
 - [task-reviewer-prompt.md](task-reviewer-prompt.md) - Dispatch task reviewer subagent (spec compliance + code quality)
-- Final whole-branch review: `ew-matt-code-review` (standards + spec) on the whole branch, then `ew-ponytail-review` for bloat; hand both the `MERGE_BASE..HEAD` review package, then ONE fix subagent for both findings lists
+- Final whole-branch review: `aew-matt-code-review` (standards + spec) on the whole branch, then `aew-ponytail-review` for bloat; hand both the `MERGE_BASE..HEAD` review package, then ONE fix subagent for both findings lists
 
 ## Example Workflow
 
@@ -485,8 +485,8 @@ Done!
 
 **Isolation:** one `git worktree add` per ticket, cut from the integration branch by the controller (see "Parallel Tickets"); not Agent `isolation: "worktree"`; native merge-conflict handling when merging a ticket back.
 
-**Subagents use:** `ew-ponytail`, then `ew-matt-tdd`.
+**Subagents use:** `aew-ponytail`, then `aew-matt-tdd`.
 
-**Reviews:** `receiving-code-review` when handling reviewer findings; final review `ew-matt-code-review` + `ew-ponytail-review`; `/security-review` for auth, input handling, secrets or payments.
+**Reviews:** `receiving-code-review` when handling reviewer findings; final review `aew-matt-code-review` + `aew-ponytail-review`; `/security-review` for auth, input handling, secrets or payments.
 
 **After:** `verification-before-completion` before claiming done → `finishing-a-development-branch` → `graphify update .` (no LLM; `/graphify . --update` when docs changed).

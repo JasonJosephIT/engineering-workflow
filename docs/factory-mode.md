@@ -78,8 +78,8 @@ hourly heartbeat is only the backstop.
   and there is something to do (ready tickets or approved tickets to merge). Otherwise Orca records
   a skipped run and spends nothing. When it does run, the agent is a cheap model that
   only runs one command.
-- New skill `ew-factory`: the one-ticket worker brief. It is SDD for a single ticket:
-  load ew-ponytail and ew-matt-tdd, implement on the claimed branch, run `gates.sh`,
+- New skill `aew-factory`: the one-ticket worker brief. It is SDD for a single ticket:
+  load aew-ponytail and aew-matt-tdd, implement on the claimed branch, run `gates.sh`,
   have a fresh Sonnet reviewer read the diff cold and prove the new test fails without
   the change, fix once if needed, then `workflow.py factory report <ticket>
   approved|blocked --slowed-by "<one line>"`.
@@ -141,7 +141,7 @@ change; the factory carries on by itself once you clear the pile below the cap.
 
 ## How it ties to skill routing
 
-![How factory mode and skill routing fit together](ew-map.svg)
+![How factory mode and skill routing fit together](aew-map.svg)
 
 Skill routing (`docs/skill-routing.md`) ships right after this and plugs into the same
 loop. The factory needs none of it to work; each piece is used only when installed.
@@ -151,7 +151,7 @@ loop. The factory needs none of it to work; each piece is used only when install
 - The factory always runs on Orca, so its final review is multi-model-review
   (replacing code-review + ponytail-review), plus `critique` when UI changed.
 - The factory's hooks write the same per-ticket state files as SDD, so
-  `ew-flightdeck` shows factory tickets next to in-chat ones. Orca cards stay the
+  `aew-flightdeck` shows factory tickets next to in-chat ones. Orca cards stay the
   Needs-Human surface.
 - `blast_radius: high` already covers the design system; those tickets also get
   `critique` before you approve the merge.
@@ -231,8 +231,8 @@ A feature can carry one approved goal that the factory climbs once its tickets a
   the untouched climb branch to the integration tip and tries again.
 
 - Once every ticket is merged and nothing is startable, `tick` claims
-  `factory/<feature>-climb` and launches one worker with the ew-factory climb brief,
-  which runs ew-hill-climb unattended. The climb is ledger entry `climb`: same gate,
+  `factory/<feature>-climb` and launches one worker with the aew-factory climb brief,
+  which runs aew-hill-climb unattended. The climb is ledger entry `climb`: same gate,
   caps, control-file hold, blast-radius hold, `approve` and `requeue` as a ticket. A
   climb file without `Status: ready-for-agent` is ignored.
 - The final review waits until the climb merges, so it reviews the climbed code.
@@ -303,7 +303,7 @@ A feature can carry one approved goal that the factory climbs once its tickets a
 - Each worker reports one "slowed by" line; the cycle digest shows them next to total
   queue wait.
 - Code owns the loop: `workflow.py factory tick` (Python) does sequencing, caps,
-  merges and mode changes; the LLM controller is dropped. `ew-factory` becomes the
+  merges and mode changes; the LLM controller is dropped. `aew-factory` becomes the
   one-ticket worker brief. The heartbeat agent only runs `tick` on a cheap model.
 - Branch claims: `tick` creates `factory/<ticket-id>`; existing branch = already
   claimed. With a remote, first push wins.
@@ -322,7 +322,7 @@ A feature can carry one approved goal that the factory climbs once its tickets a
   (interrupt mid-ticket, resume later from the ledger).
 - Heartbeat: hourly Orca automation with precheck.
 - Concurrency: 3 by default.
-- Home: engineering-workflow repo, new `ew-factory` skill + `workflow.py factory`,
+- Home: engineering-workflow repo, new `aew-factory` skill + `workflow.py factory`,
   released as v0.3.0.
 - One cycle = one wave (kept as default; your answer covered pause, not cycle size).
 

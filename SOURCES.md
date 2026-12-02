@@ -13,8 +13,8 @@ history, or private project content is included.
 | Deploy / incident support | Personal copies of engineering plugin skills | vendored 2026-10-14; individual revision unavailable |
 | Autopilot / docs-health | New stdlib implementation of requested behavior | package version; no dependency on Claude TSX runtime |
 | Headroom | https://github.com/headroomlabs-ai/headroom | external optional runtime; not vendored or auto-updated |
-| i-have-adhd | https://github.com/ayghri/i-have-adhd | 0.4.1, marketplace install record 1ecea1993b7fce257ffbd686c070948b5e07eda6; SKILL.md only, renamed ew-i-have-adhd |
-| Fable adapter (`ew-fable`) | Matt Shumer, "You're Prompting Fable 5.2 Wrong", https://www.youtube.com/watch?v=M--oC9_5HI8 | video dated 2026-11-11; one practitioner's report, paraphrased and mapped to this workflow, not measured here |
+| i-have-adhd | https://github.com/ayghri/i-have-adhd | 0.4.1, marketplace install record 1ecea1993b7fce257ffbd686c070948b5e07eda6; SKILL.md only, renamed aew-i-have-adhd |
+| Fable adapter (`aew-fable`) | Matt Shumer, "You're Prompting Fable 5.2 Wrong", https://www.youtube.com/watch?v=M--oC9_5HI8 | video dated 2026-11-11; one practitioner's report, paraphrased and mapped to this workflow, not measured here |
 | Implementation review | Original workflow integration | v0.2.0 producer guidance; private Daydreamer bundle and outbox |
 | Portfolio discovery standard | Open Thoughts `standards/portfolio-enrichment.json` and `docs/adr/ADR-002-eight-section-enrichment.md` | external versioned contract 1.0.0; source/version/hash pinned per project, not vendored |
 
@@ -24,9 +24,9 @@ The Guard install record may identify a marketplace commit rather than a commit
 in the component repository. Source branches of cache snapshots are unknown.
 
 Matt Pocock promoted skills and support resources retain their relative layout.
-Only discovery names change to ew-matt-*. The core maps original references to
+Only discovery names change to aew-matt-*. The core maps original references to
 the installed names. Its user-only invocation policies are preserved.
-Personal skills use ew-*. SDD has portable skill-directory resolution, GLOSSARY
+Personal skills use aew-*. SDD has portable skill-directory resolution, GLOSSARY
 naming, native merge-conflict handling, platform-aware models, and the newer
 bounded agent budget. Its helper scratch directory is .engineering-workflow-state.
 The shared core settles conflicting historical prose; it takes precedence within

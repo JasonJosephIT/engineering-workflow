@@ -1,6 +1,6 @@
 # Engineering workflow
 
-One versioned process for Claude Code, Codex, Gemini CLI and Antigravity. Version **0.9.2**.
+One versioned process for Claude Code, Codex, Gemini CLI and Antigravity. Version **0.10.0**.
 Matt Pocock planning/TDD/review + personal SDD + Ponytail, with Claude Guard,
 portable Autopilot and docs-health. Optional Headroom startup support. No Runpod,
 entertainment, or required TypeSafe dependency.
@@ -11,9 +11,9 @@ Requires Git, Python **3.11+**, and access to this private repository. Clone a
 release, verify it, explicitly select the platform, then install:
 
 ```sh
-git clone --branch v0.9.2 https://github.com/JasonJosephIT/engineering-workflow.git
+git clone --branch v0.10.0 https://github.com/JasonJosephIT/engineering-workflow.git
 cd engineering-workflow
-python3 -B workflow.py verify --expected 0.9.2
+python3 -B workflow.py verify --expected 0.10.0
 python3 -B workflow.py install --scope user --platform codex --dry-run
 python3 -B workflow.py install --scope user --platform codex
 ```
@@ -23,7 +23,7 @@ login and no repository access. This needs Node 18+ and Python 3.11+. Run any
 `workflow.py` command through `ares-workflow`:
 
 ```sh
-npx ares-workflow verify --expected 0.9.2
+npx ares-workflow verify --expected 0.10.0
 npx ares-workflow install --scope user --platform codex
 ```
 
@@ -42,8 +42,13 @@ Guard/Headroom/autopilot/docs-health plugins, retired Superpowers/engineering/
 Taskmaster, Runpod and entertainment in the selected platform configuration.
 It removes old Headroom startup/shell registrations. It leaves other plugins,
 MCP configurations, permission rules and credentials alone. Skill files from
-older installations are not deleted; managed instructions select `ew-` skills.
+older installations are not deleted; managed instructions select `aew-` skills.
 Review any remaining manual/custom duplicates with the platform's plugin UI.
+
+Upgrading from 0.9.x: skills are now named `aew-*` (they were `ew-*`). Reinstalling
+removes the old `ew-*` links that point at this runtime's skills and leaves any other
+`ew-*` entry alone; update your own notes that name `ew-` skills. On Windows, user
+installs link skills with directory junctions and accept existing junctions.
 
 Add `--headroom` only where the external `headroom` CLI is already installed and
 configured. Exactly one workflow startup hook calls `headroom init hook ensure`;
@@ -61,11 +66,11 @@ under a project with `workflow.py workspace --of Hercules --name Herculean_plugi
 Hand the build and area naming to AO MiMo workers, one per workspace:
 `workflow.py graph --handoff herculean --handoff hercules-platform --spawn` (omit `--spawn` to preview).
 
-Add `--wool` for wool mode: completion verification (`ew-verification-before-completion`)
-and docs upkeep (`ew-docs-health`, glossary/ADR updates) become optional, run only
+Add `--wool` for wool mode: completion verification (`aew-verification-before-completion`)
+and docs upkeep (`aew-docs-health`, glossary/ADR updates) become optional, run only
 when asked. Graphify stays mandatory. Integrity, Guard, TDD and review gates stay on.
 
-Add `--adhd` to load the vendored i-have-adhd ruleset (`ew-i-have-adhd`) at every
+Add `--adhd` to load the vendored i-have-adhd ruleset (`aew-i-have-adhd`) at every
 session start. The same single startup hook injects it; only Claude has session
 evidence so far. Without the flag the skill
 stays installed but runs only when invoked. `--replace-overlap` disables the
@@ -113,7 +118,7 @@ GitHub authentication and compare the expected release commit when bootstrapping
 
 An upgrade is explicit: inspect a new release, check out its tag in this package
 repository and rerun install. No startup pull or silent upstream skill updates.
-`ew-workflow-update` does those steps on request: tests, install with the recorded
+`aew-workflow-update` does those steps on request: tests, install with the recorded
 flags, verify; for the user install or, with `--project`, a project's pin.
 User defaults may advance while projects retain their committed older pins.
 
@@ -163,8 +168,8 @@ python3 -B workflow.py factory cycle | approve TICKET | requeue TICKET | queue [
 **Climb, then the next feature.** A feature may commit `.scratch/<feature>/climb.md`
 with `**Status:** ready-for-agent` (approved with the tickets), a `**Blast radius:**`
 line, and the goal: metric command, target, guardrails and round budget. Once every
-ticket has merged, the factory runs one climb worker (`ew-hill-climb`, through the
-ew-factory climb brief) on `factory/<feature>-climb`. Its id is `climb`, and it is
+ticket has merged, the factory runs one climb worker (`aew-hill-climb`, through the
+aew-factory climb brief) on `factory/<feature>-climb`. Its id is `climb`, and it is
 gated, capped, merged, approved and requeued like a ticket. The final review runs
 after the climb merges.
 
@@ -237,7 +242,7 @@ this file. Public-facing describes project audience independently of publication
 visibility; it grants no publishing permission. Review configured metadata before
 committing it, especially source locations and discovery content.
 
-At a meaningful checkpoint or handoff, use `ew-implementation-review` to present
+At a meaningful checkpoint or handoff, use `aew-implementation-review` to present
 a short human review in chat and queue it for Open Thoughts. Review only relevant
 standard sections and state gaps. Existing mandatory tests and review budgets
 remain; this narrative summarizes evidence and never substitutes for approval.
@@ -316,7 +321,7 @@ be. Credential detection warns after writes; it is not pre-publication DLP.
 The repository root is also a Claude Code plugin (`.claude-plugin/plugin.json`,
 `hooks/hooks.json`). Hooks run this repository's `workflow.py` from
 `${CLAUDE_PLUGIN_ROOT}`; a project pin still takes precedence. Skills appear
-as `engineering-workflow:<name>` instead of `ew-<name>`, and the plugin adds no
+as `engineering-workflow:<name>` instead of `aew-<name>`, and the plugin adds no
 CLAUDE.md block, Headroom startup or always-on ADHD ruleset. Build the upload zip
 from a release tag with only the package files:
 

@@ -806,7 +806,7 @@ def merge_approved(state, ledger, out):
 def worker_brief(state, ticket, worktree):
     path = Path(worktree) / Path(ticket["path"]).relative_to(state["integration_checkout"])
     kind = ("climb brief). Climb file" if ticket["id"] == CLIMB else "worker brief). Ticket")
-    return (f"Use the ew-factory skill ({kind}: {path}. Ticket id: {ticket['id']}. "
+    return (f"Use the aew-factory skill ({kind}: {path}. Ticket id: {ticket['id']}. "
             f"Gate: {workflow_command('gate', '--ticket', ticket['id'], '--project', worktree)}. "
             f"Report: {workflow_command('report', ticket['id'], 'approved', '--detach', '--project', worktree)}"
             f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", if stuck).')
@@ -820,7 +820,7 @@ def review_brief(state, entry):
                and git("rev-parse", "HEAD", cwd=worktree))
     except subprocess.TimeoutExpired: tip = None
     if not tip: raise ValueError(f"could not bring the review worktree to {state['integration_branch']}")
-    return (f"Use the ew-factory skill (final review brief) for {state['feature']} on {state['integration_branch']} "
+    return (f"Use the aew-factory skill (final review brief) for {state['feature']} on {state['integration_branch']} "
             f"up to commit {tip}; write findings to {review_file(state)}. "
             f"Gate: {workflow_command('gate', '--ticket', REVIEW, '--project', worktree)}. "
             f"Report: {workflow_command('report', REVIEW, 'approved', '--detach', '--project', worktree)}"

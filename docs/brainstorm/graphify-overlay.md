@@ -21,7 +21,7 @@ The workflow owns the graph, not the project. `workflow.py graph` (new subcomman
 
 ## Refresh trigger
 - SessionStart already detects `stale`. Since Graphify is mandatory: run `workflow.py graph` automatically when stale (code-only takes ~1 min), or at least tell the agent to run it before broad exploration.
-- After integration: `ew-finishing-a-development-branch` runs it and commits `docs/map/`.
+- After integration: `aew-finishing-a-development-branch` runs it and commits `docs/map/`.
 
 ## Migration
 - Per project: move `graphify-out/` to the central store, add it to `.gitignore`, commit `docs/map/`.

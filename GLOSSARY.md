@@ -95,7 +95,7 @@ The marker on a ticket that has stopped and waits for a human to approve, fix or
 _Avoid_: Blocked, alert
 
 **Climb**:
-An optional metric-improvement run (`ew-hill-climb`) after the last ticket merges, scored by the factory itself.
+An optional metric-improvement run (`aew-hill-climb`) after the last ticket merges, scored by the factory itself.
 _Avoid_: Optimization pass, tuning
 
 **Final review**:

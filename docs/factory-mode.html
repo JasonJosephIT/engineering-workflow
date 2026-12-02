@@ -147,7 +147,7 @@ you run cycle/resume ─────┘        │
   <div class="card o"><h3>Review-pile cap</h3><p><code>stop_if_waiting</code> = 5. When gates, high-radius approvals and capped tickets reach 5, <code>tick</code> starts nothing new: <code>held: 5 waiting on you</code>. It carries on once you clear the pile.</p></div>
   <div class="card o"><h3>Build queue</h3><p>Workers and <code>tick</code> run <code>gates.sh</code> only via <code>factory gate</code>, which holds one of <code>build_slots</code> (default 1) lock-file slots. Queue wait is logged per ticket and doesn't count toward <code>max_minutes</code>.</p></div>
   <div class="card o"><h3>What slowed it down</h3><p>Each worker reports one <code>--slowed-by</code> line. The cycle digest lists them next to total queue wait, so the bottleneck is visible, not guessed.</p></div>
-  <div class="card a"><h3>Worker brief</h3><p><code>ew-factory</code> is now one-ticket SDD: ponytail + TDD, <code>gates.sh</code>, a fresh Sonnet reviewer that proves the new test fails without the change, one fix round, then <code>factory report</code>.</p></div>
+  <div class="card a"><h3>Worker brief</h3><p><code>aew-factory</code> is now one-ticket SDD: ponytail + TDD, <code>gates.sh</code>, a fresh Sonnet reviewer that proves the new test fails without the change, one fix round, then <code>factory report</code>.</p></div>
 </div>
 
 <h2 id="limits">Per-ticket limits</h2>
@@ -236,7 +236,7 @@ you run cycle/resume ─────┘        │
   <tr><td>Pause</td><td>Two kinds: <b>drain</b> at a ticket boundary, <b>stop</b> mid-ticket (resumes later from the ledger)</td></tr>
   <tr><td>Heartbeat</td><td>Hourly Orca automation with precheck</td></tr>
   <tr><td>Concurrency</td><td>3</td></tr>
-  <tr><td>Home</td><td>engineering-workflow repo: <code>ew-factory</code> skill + <code>workflow.py factory</code>, v0.3.0</td></tr>
+  <tr><td>Home</td><td>engineering-workflow repo: <code>aew-factory</code> skill + <code>workflow.py factory</code>, v0.3.0</td></tr>
   <tr><td>One cycle</td><td>One wave (default kept; your answer covered pause, not cycle size)</td></tr>
 </table></div>
 <p class="note" style="margin-top:24px">Not verified yet: whether Orca automations can run Claude unattended in your current permission mode on this host. That is the first thing v1 has to test, along with whether those agents run the workflow's PostToolUse hook (needed for the turn count), and whether the heartbeat accepts <code>--model haiku</code>.</p>
