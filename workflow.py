@@ -25,7 +25,7 @@ PLATFORMS = ("agy", "claude", "codex", "gemini")
 
 
 def read_json(path):
-    return json.loads(Path(path).read_text())
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def encoded(value):
@@ -74,20 +74,20 @@ def skill_map(root=ROOT):
     result = {}
     for folder in (root / "skills", root / "vendor/mattpocock/skills", root / "vendor/i-have-adhd/skills"):
         for p in sorted(folder.rglob("SKILL.md")):
-            match = re.search(r"^name: ([a-z0-9-]+)$", p.read_text(), re.M)
+            match = re.search(r"^name: ([a-z0-9-]+)$", p.read_text(encoding="utf-8"), re.M)
             if not match or match[1] in result:
                 raise ValueError("Invalid or duplicate skill name: " + str(p))
-            result[match[1]] = str(p.parent.relative_to(root))
+            result[match[1]] = p.parent.relative_to(root).as_posix()
     return result
 
 
 def freeze():
     lock = {
         "schema": 1, "name": "engineering-workflow",
-        "version": (ROOT / "VERSION").read_text().strip(),
-        "repository": REPOSITORY, "release": "v" + (ROOT / "VERSION").read_text().strip(),
+        "version": (ROOT / "VERSION").read_text(encoding="utf-8").strip(),
+        "repository": REPOSITORY, "release": "v" + (ROOT / "VERSION").read_text(encoding="utf-8").strip(),
         "skills": skill_map(),
-        "files": {str(p.relative_to(ROOT)): digest(p.read_bytes()) for p in package_paths()},
+        "files": {p.relative_to(ROOT).as_posix(): digest(p.read_bytes()) for p in package_paths()},
         "dependencies": {
             "mattpocock-skills": {"version": "1.3.1", "repository": "https://github.com/mattpocock/skills",
                 "revision": "49dd158d1076134a641b33efb035946536778336", "adapted": "discovery name only"},
@@ -123,7 +123,7 @@ def verify(root=ROOT, expected=None):
             problems.append(name)
     if problems:
         raise ValueError("Workflow integrity mismatch: " + ", ".join(problems[:12]))
-    if (root / "VERSION").read_text().strip() != lock["version"]:
+    if (root / "VERSION").read_text(encoding="utf-8").strip() != lock["version"]:
         raise ValueError("Version file does not match lock")
     return lock
 
@@ -150,11 +150,33 @@ def managed(text, block):
     return text.rstrip() + ("\n\n" if text.strip() else "") + block + "\n"
 
 
+# Project hooks run under cmd.exe, PowerShell, POSIX sh or plain argv, from the repo root or a
+# subdirectory (Agy runs them from .agents/). No shell expansion and no git subprocess: Python walks
+# up from the working directory to the committed runtime and runs it in-process (stdin, stdout and
+# the exit code pass through). -P keeps the working directory off sys.path. The code avoids
+# double quotes, $, backticks, %, !, ^, &, |, < and > so every shell passes it through unchanged.
+PROJECT_HOOK_LAUNCHER = (
+    "import sys,runpy,pathlib;c=pathlib.Path.cwd();"
+    "w=next((p/'.engineering-workflow'/'workflow.py' for p in (c,*c.parents)"
+    " if (p/'.engineering-workflow'/'workflow.py').is_file()),None);"
+    "w or (sys.stderr.write('Engineering workflow hook: no .engineering-workflow/workflow.py"
+    " in this directory or its parents.'),sys.exit(2));"
+    "sys.argv[0]=str(w);runpy.run_path(str(w),run_name='__main__')")
+
+
+def command_path(path):
+    """A path argument that cmd.exe, PowerShell and POSIX shells all read the same way."""
+    text = Path(path).as_posix()
+    if re.fullmatch(r"[\w@+=:,./-]+", text):
+        return text
+    return '"' + text + '"' if os.name == "nt" else shlex.quote(text)
+
+
 def hook_config(platform, runtime, scope, headroom):
     if scope == "project":
-        command = 'python3 "$(git rev-parse --show-toplevel)/.engineering-workflow/workflow.py"'
+        command = 'python3 -P -c "' + PROJECT_HOOK_LAUNCHER + '"'
     else:
-        command = "python3 " + shlex.quote(str(runtime / "workflow.py"))
+        command = "python3 " + command_path(runtime / "workflow.py")
     command += " hook --platform " + platform
     if platform == "agy":
         return {
@@ -264,14 +286,14 @@ def install(args):
         platforms = sorted(set(platforms + previous["platforms"]))
     changes = {}
     links = {}
-    runtime_text = str(runtime) if args.scope == "user" else ".engineering-workflow"
+    runtime_text = runtime.as_posix() if args.scope == "user" else ".engineering-workflow"
     for platform in platforms:
         instruction = {"agy": ".gemini/GEMINI.md" if args.scope == "user" else "GEMINI.md",
                        "claude": ".claude/CLAUDE.md" if args.scope == "user" else "CLAUDE.md",
                        "codex": ".codex/AGENTS.md" if args.scope == "user" else "AGENTS.md",
                        "gemini": ".gemini/GEMINI.md" if args.scope == "user" else "GEMINI.md"}[platform]
         block = (START + "\nThis managed engineering workflow supersedes earlier engineering-workflow rules.\n"
-                 "At the start of every session, run:\n\n```sh\npython3 " + shlex.quote(runtime_text + "/workflow.py")
+                 "At the start of every session, run:\n\n```sh\npython3 " + command_path(runtime_text + "/workflow.py")
                  + " session --project . --platform " + platform + "\n```\n\n"
                  "Read `" + runtime_text + "/core/WORKFLOW.md` and `" + runtime_text + "/adapters/" + platform + ".md`.\n"
                  "If the session report selects a project-pinned runtime, read its core and adapter instead.\n"
@@ -280,7 +302,7 @@ def install(args):
         target = base / instruction
         if target.is_symlink():
             raise ValueError("Refusing to rewrite symlinked instructions: " + str(target))
-        existing_text = changes[target].decode() if target in changes else (target.read_text() if target.exists() else "")
+        existing_text = changes[target].decode() if target in changes else (target.read_text(encoding="utf-8") if target.exists() else "")
         changes[target] = managed(existing_text, block).encode()
         config_path = base / {"agy": ".gemini/config/hooks.json" if args.scope == "user" else ".agents/hooks.json",
                               "claude": ".claude/settings.json", "codex": ".codex/hooks.json",
@@ -295,8 +317,14 @@ def install(args):
         skill_dir = base / (".claude/skills" if platform == "claude" else ".agents/skills")
         for name, path in lock["skills"].items():
             dest = skill_dir / name
-            relative = os.path.relpath(runtime / path, dest.parent)
-            if dest.is_symlink() and os.readlink(dest) == relative:
+            relative = os.path.relpath(runtime / path, dest.parent)  # native: Windows links need backslashes
+            posix = Path(relative).as_posix()
+            if dest.is_symlink() and Path(os.readlink(dest)).as_posix() == posix:
+                continue
+            # Git without core.symlinks (the Windows default) checks a committed link out as a small
+            # file holding the link text. That is this install's own link: leave it alone.
+            if (dest.is_file() and not dest.is_symlink() and dest.stat().st_size < 512
+                    and dest.read_text(encoding="utf-8", errors="replace").strip() == posix):
                 continue
             if dest.exists() or dest.is_symlink():
                 raise ValueError("Refusing unmanaged skill conflict: " + str(dest))
@@ -304,7 +332,7 @@ def install(args):
     if args.replace_overlap and "codex" in platforms:
         codex_config = base / ".codex/config.toml"
         if codex_config.exists():
-            changes[codex_config] = disable_codex_plugins(codex_config.read_text()).encode()
+            changes[codex_config] = disable_codex_plugins(codex_config.read_text(encoding="utf-8")).encode()
     for p in changes:
         if not p.resolve().is_relative_to(base):
             raise ValueError("Configuration path escapes install root")
@@ -587,7 +615,7 @@ def hook(platform, data, event=None):
         rules = ""
         if state.get("adhd"):
             # Same text the upstream always-on hook injects, minus front matter.
-            rules = (runtime / ADHD_SKILL).read_text().split("---", 2)[2].strip()
+            rules = (runtime / ADHD_SKILL).read_text(encoding="utf-8").split("---", 2)[2].strip()
             rules = ("\n\nADHD MODE ACTIVE (always-on). The ruleset below applies to every response. "
                      '"stop adhd mode" turns it off for this session.\n\n' + rules)
             report["adhd"] = "always-on ruleset injected"

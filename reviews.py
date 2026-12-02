@@ -22,7 +22,7 @@ SECRETS = re.compile(r'(?:sk-[A-Za-z0-9_-]{20,}|gh[pousr]_[A-Za-z0-9]{20,}|githu
 CONTACT = re.compile(r'[\w.+-]+@[\w-]+\.[\w.]+|(?<!\d)(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?!\d)')
 
 
-def load(path): return json.loads(Path(path).read_text())
+def load(path): return json.loads(Path(path).read_text(encoding="utf-8"))
 def encode(value): return (json.dumps(value, indent=2, sort_keys=True) + '\n').encode()
 def sha(value): return hashlib.sha256(encode(value)).hexdigest()
 def now(): return datetime.now(timezone.utc).isoformat()

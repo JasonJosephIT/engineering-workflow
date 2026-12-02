@@ -433,7 +433,7 @@ def load(directory):
 
 def header_fields(path):
     fields = {}
-    for key, value in re.findall(r"^\**([A-Z][A-Za-z ]*?):\**[ \t]*(\S.*?)[ \t]*$", path.read_text(), re.M):
+    for key, value in re.findall(r"^\**([A-Z][A-Za-z ]*?):\**[ \t]*(\S.*?)[ \t]*$", path.read_text(encoding="utf-8"), re.M):
         fields.setdefault(key, value)  # the header's line wins over later body lines
     return fields
 
@@ -633,7 +633,7 @@ def starter_gate(checkout):
     if any((checkout / "tests").glob("*.py")): checks.append(("tests", "python3 -m unittest discover -s tests"))
     if (checkout / "package.json").is_file(): checks.append(("npm-test", "npm test"))
     makefile = checkout / "Makefile"
-    if makefile.is_file() and re.search(r"^test:", makefile.read_text(), re.M): checks.append(("make-test", "make test"))
+    if makefile.is_file() and re.search(r"^test:", makefile.read_text(encoding="utf-8"), re.M): checks.append(("make-test", "make test"))
     lines = ["#!/usr/bin/env bash", "# Factory gate: the last line must be exactly GATES: PASS."]
     lines += [f'{cmd} || {{ echo "GATES: FAIL {name}"; exit 1; }}' for name, cmd in checks]
     return "\n".join([*lines, 'echo "GATES: PASS"'])
