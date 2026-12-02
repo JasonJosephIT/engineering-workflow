@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,7 +43,7 @@ class WorkflowTests(unittest.TestCase):
         return self.cli("install", "--project", str(self.project), "--platform", "all", *args)
 
     def test_package_integrity_and_version(self):
-        self.assertEqual(workflow.verify()["version"], "0.9.1")
+        self.assertEqual(workflow.verify()["version"], "0.9.2")
         with self.assertRaises(ValueError):
             workflow.verify(expected="99.0.0")
 
@@ -225,6 +227,17 @@ class WorkflowTests(unittest.TestCase):
         self.install()
         self.assertNotIn("ADHD MODE", start())
 
+    def test_reinstall_accepts_git_symlink_placeholder_files(self):
+        # Git on Windows (core.symlinks=false) checks committed skill links out as files holding the link text.
+        self.install()
+        link = self.project / ".claude/skills/ew-autopilot"
+        target = Path(os.readlink(link)).as_posix()
+        link.unlink()
+        link.write_text(target)
+        self.install()
+        self.assertFalse(link.is_symlink())
+        self.assertEqual(link.read_text(), target)
+
     def test_wool_rules_injected_only_when_installed_with_flag(self):
         def start():
             r = subprocess.run([sys.executable, "-B", str(self.project / ".engineering-workflow/workflow.py"),
@@ -320,6 +333,84 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         output = json.loads(result.stdout)
         self.assertIn("verified", output["hookSpecificOutput"]["additionalContext"])
+
+    def project_hook_commands(self):
+        """(platform, event, command) for every project hook registration the installer wrote."""
+        found = []
+        agy = json.loads((self.project / ".agents/hooks.json").read_text())["engineering-workflow"]
+        for event, entries in agy.items():
+            for entry in entries:
+                for h in entry.get("hooks", [entry]):
+                    found.append(("agy", event, h["command"]))
+        for platform, rel in (("claude", ".claude/settings.json"), ("codex", ".codex/hooks.json"),
+                              ("gemini", ".gemini/settings.json")):
+            for event, entries in json.loads((self.project / rel).read_text())["hooks"].items():
+                found.extend((platform, event, h["command"]) for e in entries for h in e["hooks"])
+        return found
+
+    def hook_payload(self, platform, event):
+        if platform == "agy":
+            data = {"workspacePaths": [str(self.project)]}
+            if event == "PreToolUse": data["toolCall"] = {"name": "run_command", "args": {"CommandLine": "git status"}}
+            return data
+        data = {"hook_event_name": event, "cwd": str(self.project)}
+        if event in ("PreToolUse", "BeforeTool"): data.update(tool_name="Bash", tool_input={"command": "git status"})
+        if event in ("PostToolUse", "AfterTool"): data.update(tool_name="Bash", tool_input={})
+        return data
+
+    def test_project_hooks_need_no_shell_and_run_from_agents_dir(self):
+        # Agy runs hooks from .agents/ with no POSIX shell; Windows cmd.exe and argv runners never expand $(...).
+        old = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command":
+            'python3 "$(git rev-parse --show-toplevel)/.engineering-workflow/workflow.py" hook --platform claude'}]}]}}
+        (self.project / ".claude").mkdir()
+        (self.project / ".claude/settings.json").write_text(json.dumps(old))
+        self.install()
+        commands = self.project_hook_commands()
+        self.assertEqual(len(commands), 16)
+        for platform, event, command in commands:
+            self.assertNotIn("$", command)
+            self.assertNotIn("git rev-parse", command)
+            self.assertIn("workflow.py", command)
+            self.assertIn(" hook --platform " + platform, command)
+            result = subprocess.run(shlex.split(command), cwd=self.project / ".agents", text=True,
+                                    capture_output=True, input=json.dumps(self.hook_payload(platform, event)))
+            self.assertEqual(result.returncode, 0, (platform, event, result.stderr))
+            output = json.loads(result.stdout)
+            if event == "SessionStart":
+                self.assertIn("verified", json.dumps(output))
+
+    def test_project_hook_runs_under_every_available_shell(self):
+        self.install()
+        deep = self.project / "src/deep"; deep.mkdir(parents=True)
+        command = next(c for p, e, c in self.project_hook_commands() if p == "claude" and e == "SessionStart")
+        runners = [("default shell", lambda: {"args": command, "shell": True})]
+        for name in ("pwsh", "powershell"):
+            if shutil.which(name):
+                runners.append((name, lambda n=name: {"args": [shutil.which(n), "-NoProfile", "-NonInteractive",
+                                                               "-Command", command]}))
+        bash = shutil.which("bash")
+        if bash and "system32" not in bash.lower():  # skip the WSL launcher on Windows
+            runners.append(("bash", lambda: {"args": [bash, "-c", command]}))
+        for name, runner in runners:
+            for cwd in (self.project, self.project / ".agents", deep):
+                result = subprocess.run(**runner(), cwd=cwd, text=True, capture_output=True,
+                                        input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(cwd)}))
+                self.assertEqual(result.returncode, 0, (name, str(cwd), result.stderr))
+                self.assertIn("verified", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+
+    def test_project_hook_without_runtime_fails_closed(self):
+        command = workflow.hook_config("codex", None, "project", False)["PreToolUse"][0]["hooks"][0]["command"]
+        # The filesystem root: a temp dir can sit under a home that has its own user install.
+        result = subprocess.run(shlex.split(command), cwd=self.project.anchor, text=True, capture_output=True, input="{}")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no .engineering-workflow/workflow.py", result.stderr)
+
+    def test_user_hook_path_is_quoted_for_every_shell(self):
+        self.assertEqual(workflow.command_path(Path("/home/me/.engineering-workflow/workflow.py")),
+                         "/home/me/.engineering-workflow/workflow.py")
+        spaced = workflow.command_path(Path(str(self.project / "workflow.py")))
+        self.assertNotIn("\\", spaced)
+        self.assertTrue(spaced.startswith(("'", '"')))
 
     def test_docs_reports_missing_tools_without_claiming_refresh(self):
         data = workflow.docs(self.project)

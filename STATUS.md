@@ -2,7 +2,7 @@
 status: active
 progress: 100
 next_date: ""
-updated: 2026-11-22
+updated: 2026-12-02
 ---
 
 # STATUS
@@ -38,6 +38,7 @@ Review: `.scratch/factory-review/report.md` + `.html`.
    the `terminal read` and `terminal show` reply shapes on a real run.
 
 ## Decisions
+- 2026-12-02: v0.9.2 (branch `fix/windows-project-hooks`): project hooks no longer use `$(git rev-parse --show-toplevel)`, which no Windows hook runner expands (Agy also runs hooks from `.agents/`). They now run `python3 -P -c "<launcher>"`: Python walks up from the working directory to `.engineering-workflow/workflow.py` and runs it with `runpy` (stdin, stdout and exit code pass through; exit 2 if none found). The launcher avoids `"`, `$`, backticks, `%`, `!`, `^`, `&`, `|`, `<`, `>` so cmd.exe, PowerShell, bash and argv runners read it the same. Also: user-scope hook paths use forward slashes, UTF-8 reads everywhere, lock keys use POSIX separators, and reinstall accepts Git's plain-file symlink placeholders (Windows `core.symlinks=false`). Tests on Windows: the 5 new tests pass; 6 failures remain that also fail on unchanged `main` (graphify on Windows, `${CLAUDE_PLUGIN_ROOT}` not expanded by the test's shell).
 - 2026-11-22: consolidated leftover branches via consolidate/2026-11-22, reviewed by Fable. Merged `feature/linux-systemd-heartbeat` (AO runner heartbeat: systemd user timer on Linux; unreleased, tests 179/179); skipped `claude/npm-package-check-cf8fd4` (one stale 2026-11-10 STATUS note about publishing npm 0.5.0, superseded by v0.9.1).
 - 2026-11-22: Consolidation pass: merged 2 finished branches into main, saved uncommitted work on wip/*-2026-11-22 branches, refreshed the code graph and added/migrated GLOSSARY.md.
 

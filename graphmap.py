@@ -40,7 +40,7 @@ def identity(root):
     Without a workspace file the folder is a project with a single workspace of the same name."""
     root = Path(root)
     path = root / WORKSPACE_FILE
-    data = json.loads(path.read_text()) if path.is_file() else {}
+    data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     workspace = slug(data.get("workspace") or root.resolve().name)
     project = slug(data.get("project") or workspace)
     return {"project": project, "workspace": workspace, "declared": path.is_file()}
@@ -76,7 +76,7 @@ def status(project):
         return "legacy graphify-out/ committed; run workflow.py graph --migrate"
     if not path.is_file():
         return "absent"
-    m = re.search(r"^Built from commit: `([0-9a-f]{7,40})`", path.read_text(), re.M)
+    m = re.search(r"^Built from commit: `([0-9a-f]{7,40})`", path.read_text(encoding="utf-8"), re.M)
     if not m:
         return "stale"
     if subprocess.run(["git", "cat-file", "-e", m.group(1) + "^{commit}"], cwd=project,
@@ -106,7 +106,7 @@ def _link(project, migrate):
     if not out.is_symlink():
         out.symlink_to(home, target_is_directory=True)
     ignore = project / ".gitignore"
-    lines = ignore.read_text().splitlines() if ignore.exists() else []
+    lines = ignore.read_text(encoding="utf-8").splitlines() if ignore.exists() else []
     if not any(l.strip().strip("/") == OUT for l in lines):
         ignore.write_text("\n".join([*lines, OUT]) + "\n")
     return home
@@ -178,8 +178,8 @@ def build(project, migrate=False):
     out = project / MAP
     out.parent.mkdir(parents=True, exist_ok=True)
     ident = identity(project)
-    labels = json.loads((project / LABELS).read_text()) if (project / LABELS).is_file() else {}
-    out.write_text(render(json.loads(graph_path.read_text()), commit, ident, siblings(project), labels))
+    labels = json.loads((project / LABELS).read_text(encoding="utf-8")) if (project / LABELS).is_file() else {}
+    out.write_text(render(json.loads(graph_path.read_text(encoding="utf-8")), commit, ident, siblings(project), labels), encoding="utf-8")
     return {"graph": "refreshed", "map": str(MAP), "store": str(home), **ident,
             "next": "commit docs/map/ and .gitignore with the change"}
 
