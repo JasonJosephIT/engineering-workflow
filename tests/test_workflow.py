@@ -43,7 +43,7 @@ class WorkflowTests(unittest.TestCase):
         return self.cli("install", "--project", str(self.project), "--platform", "all", *args)
 
     def test_package_integrity_and_version(self):
-        self.assertEqual(workflow.verify()["version"], "0.9.2")
+        self.assertEqual(workflow.verify()["version"], "0.10.0")
         with self.assertRaises(ValueError):
             workflow.verify(expected="99.0.0")
 
@@ -160,7 +160,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(json.loads(r.stdout), {})
 
     def test_unmanaged_conflict_fails_before_writes(self):
-        p = self.project / ".agents/skills/ew-ponytail"
+        p = self.project / ".agents/skills/aew-ponytail"
         p.mkdir(parents=True); (p / "SKILL.md").write_text("mine")
         self.cli("install", "--project", str(self.project), "--platform", "all", success=False)
         self.assertEqual((p / "SKILL.md").read_text(), "mine")
@@ -222,21 +222,53 @@ class WorkflowTests(unittest.TestCase):
         context = start()
         self.assertIn('"adhd": "always-on ruleset injected"', context)
         self.assertIn("ADHD MODE ACTIVE", context)
-        self.assertNotIn("name: ew-i-have-adhd", context)
-        self.assertTrue((self.project / ".claude/skills/ew-i-have-adhd").is_symlink())
+        self.assertNotIn("name: aew-i-have-adhd", context)
+        self.assertTrue((self.project / ".claude/skills/aew-i-have-adhd").is_symlink())
         self.install()
         self.assertNotIn("ADHD MODE", start())
 
     def test_reinstall_accepts_git_symlink_placeholder_files(self):
         # Git on Windows (core.symlinks=false) checks committed skill links out as files holding the link text.
         self.install()
-        link = self.project / ".claude/skills/ew-autopilot"
+        link = self.project / ".claude/skills/aew-autopilot"
         target = Path(os.readlink(link)).as_posix()
         link.unlink()
         link.write_text(target)
         self.install()
         self.assertFalse(link.is_symlink())
         self.assertEqual(link.read_text(), target)
+
+    def test_reinstall_removes_pre_aew_links_and_keeps_unrelated_ones(self):
+        self.install()
+        claude, agents = self.project / ".claude/skills", self.project / ".agents/skills"
+        old = claude / "ew-autopilot"  # a pre-0.10.0 link to the same skill
+        old.symlink_to(os.readlink(claude / "aew-autopilot"), target_is_directory=True)
+        stand_in = agents / "ew-autopilot"  # Git's plain-file stand-in for a committed pre-0.10.0 link
+        stand_in.write_text(Path(os.readlink(agents / "aew-autopilot")).as_posix())
+        mine = claude / "ew-mine"  # an ew- name that is not a workflow skill
+        mine.mkdir()
+        other = claude / "ew-fable"  # an ew- name of a workflow skill, but a real folder: not ours
+        other.mkdir()
+        self.install()
+        self.assertFalse(old.exists() or old.is_symlink())
+        self.assertFalse(stand_in.exists())
+        self.assertTrue((claude / "aew-autopilot").is_symlink())
+        self.assertTrue(mine.is_dir() and other.is_dir())
+
+    @unittest.skipUnless(os.name == "nt", "junctions are Windows-only")
+    def test_windows_user_install_uses_and_accepts_junctions(self):
+        import _winapi
+        home = self.base / "home"; (home / ".claude").mkdir(parents=True)
+        self.cli("install", "--scope", "user", "--home", str(home), "--platform", "claude")
+        link = home / ".claude/skills/aew-autopilot"
+        self.assertTrue(workflow.is_junction(link))
+        self.assertTrue((link / "SKILL.md").is_file())
+        old = home / ".claude/skills/ew-autopilot"  # a pre-0.10.0 junction under the old name
+        _winapi.CreateJunction(str(home / ".engineering-workflow/skills/autopilot"), str(old))
+        self.cli("install", "--scope", "user", "--home", str(home), "--platform", "claude")
+        self.assertFalse(workflow.is_junction(old) or old.exists())
+        self.assertTrue(workflow.is_junction(link))
+        self.assertTrue((home / ".engineering-workflow/skills/autopilot/SKILL.md").is_file())
 
     def test_wool_rules_injected_only_when_installed_with_flag(self):
         def start():

@@ -6,8 +6,8 @@
     {
       "name": "engineering-workflow",
       "source": "./",
-      "description": "The ew- workflow skills, vendored Matt Pocock and i-have-adhd skills, and the Guard / credential-scan / goal-continuation hooks.",
-      "version": "0.9.2"
+      "description": "The aew- workflow skills, vendored Matt Pocock and i-have-adhd skills, and the Guard / credential-scan / goal-continuation hooks.",
+      "version": "0.10.0"
     }
   ]
 }

@@ -1,5 +1,5 @@
 ---
-name: ew-matt-grill-me
+name: aew-matt-grill-me
 description: A relentless interview to sharpen a plan or design.
 disable-model-invocation: true
 ---

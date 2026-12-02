@@ -1,6 +1,6 @@
 ---
-name: ew-workflow-update
-description: Update an installed engineering workflow to its newest release, a tag, or a branch, keeping the installed platforms and the Headroom/ADHD flags. Works on the user install or a project's pin. Use when the user says "update the workflow", "upgrade engineering workflow", "install the latest workflow release", "re-pin this project", "install from branch X", or /ew-workflow-update.
+name: aew-workflow-update
+description: Update an installed engineering workflow to its newest release, a tag, or a branch, keeping the installed platforms and the Headroom/ADHD flags. Works on the user install or a project's pin. Use when the user says "update the workflow", "upgrade engineering workflow", "install the latest workflow release", "re-pin this project", "install from branch X", or /aew-workflow-update.
 argument-hint: "[tag-or-branch] [--project PATH] [--dry-run]"
 ---
 

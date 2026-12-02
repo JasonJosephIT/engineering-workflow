@@ -642,7 +642,7 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(marker['ticket'], 'review')
         self.assertEqual(len(self.final_reviews()), 1)
         prompt = self.prompt(self.final_reviews()[0])
-        self.assertIn(f'Use the ew-factory skill (final review brief) for demo on build/demo up to commit {tip}', prompt)
+        self.assertIn(f'Use the aew-factory skill (final review brief) for demo on build/demo up to commit {tip}', prompt)
         self.assertIn(str(self.state_dir / 'final-review.md'), prompt)
         self.assertIn(f"report review approved --detach --project '{tree}'", prompt)
         self.cli('precheck'); self.cli('tick')  # supervised while it works; one review, not one per tick
@@ -947,15 +947,15 @@ class FactoryTests(unittest.TestCase):
         self.assertIn('heartbeat', self.cli('uninstall').stdout)
         self.assertFalse((self.state_dir / 'state.json').exists())
 
-    def test_workers_launch_with_the_ew_factory_worker_brief(self):
+    def test_workers_launch_with_the_aew_factory_worker_brief(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick')
         prompt = self.launches()[0][self.launches()[0].index('--prompt') + 1]
-        self.assertTrue(prompt.startswith('Use the ew-factory skill (worker brief). '
+        self.assertTrue(prompt.startswith('Use the aew-factory skill (worker brief). '
                                           f'Ticket: {self.worktree / ".scratch/demo/issues/01-thing.md"}. Ticket id: 01. Gate: '), prompt)
         self.assertIn(f"gate --ticket 01 --project '{self.worktree}'", prompt)
         self.assertIn(f"report 01 approved --detach --project '{self.worktree}'", prompt)
         lock = json.loads((ROOT / 'workflow.lock.json').read_text())
-        self.assertEqual(lock['skills']['ew-factory'], 'skills/factory')
+        self.assertEqual(lock['skills']['aew-factory'], 'skills/factory')
     def test_worker_handle_is_read_from_a_legacy_launch_wrapped_reply(self):
         (self.orca_dir / 'legacy-launch').touch()
         self.cli('install', '--feature', 'demo'); self.cli('tick')
@@ -1781,7 +1781,7 @@ class AoRunnerTests(unittest.TestCase):
         self.assertNotIn('--prompt', spawn)  # the brief goes in only after the marker exists
         brief = self.sends('demo-2')
         self.assertEqual(len(brief), 1)
-        self.assertIn('Use the ew-factory skill (worker brief)', brief[0])
+        self.assertIn('Use the aew-factory skill (worker brief)', brief[0])
         self.assertIn(f"--project {shlex.quote(str(tree))}", brief[0])
 
         (tree / 'thing.txt').write_text('built\n')
@@ -1932,7 +1932,7 @@ class AoRunnerTests(unittest.TestCase):
         tree = self.ticket_tree('review')
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=tree), self.git('rev-parse', 'build/demo'))
         brief = self.sends('demo-3')[-1]
-        self.assertIn('Use the ew-factory skill (final review brief) for demo on build/demo', brief)
+        self.assertIn('Use the aew-factory skill (final review brief) for demo on build/demo', brief)
         self.assertIn(str(self.state_dir / 'final-review.md'), brief)
         self.assertIn('Run this from the integration checkout', self.cli('approve', '01', project=tree, ok=False).stderr)
         self.cli('report', 'review', 'approved', '--slowed-by', 'nothing', project=tree)

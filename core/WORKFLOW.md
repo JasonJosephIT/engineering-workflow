@@ -11,10 +11,10 @@ do not claim Guard enforcement or automatic continuation there.
 
 ## Skill resolution
 
-Use the skill names in `workflow.lock.json`. Matt Pocock skills use `ew-matt-`,
-personal skills use `ew-`. An upstream reference such as `mattpocock-skills:tdd`,
-`tdd`, or `/to-spec` means the corresponding `ew-matt-` skill. Ponytail references
-mean `ew-ponytail`. Preserve upstream relative reference paths. If a native Skill
+Use the skill names in `workflow.lock.json`. Matt Pocock skills use `aew-matt-`,
+personal skills use `aew-`. An upstream reference such as `mattpocock-skills:tdd`,
+`tdd`, or `/to-spec` means the corresponding `aew-matt-` skill. Ponytail references
+mean `aew-ponytail`. Preserve upstream relative reference paths. If a native Skill
 tool is unavailable, read the indicated SKILL.md and its relevant references.
 User-only invocation metadata remains binding: ask the human to invoke setup,
 grilling entry points, Wayfinder, to-spec and to-tickets when needed; a pipeline
@@ -48,14 +48,14 @@ project audience; it grants no permission to publish project facts or reviews.
 
 ## Implementation and review
 
-Use ew-subagent-driven-development for approved build tickets, or ew-matt-implement
+Use aew-subagent-driven-development for approved build tickets, or aew-matt-implement
 for one small ticket. Before starting, batch any contradictions between the spec,
 tests and review standards for a human decision. Do not implement on main/master
 without consent. Independent ready tickets may run in parallel, one worktree each,
 created from the integration branch tip. Merge each blocker before its dependants.
 Use fresh agent contexts containing only the ticket and a focused context pack.
 
-Implementers load ew-ponytail then ew-matt-tdd: existing code, stdlib and native
+Implementers load aew-ponytail then aew-matt-tdd: existing code, stdlib and native
 facilities first; no speculative flexibility. Test at approved public seams with
 red/green evidence. Run focused checks while iterating, the full relevant suite
 before commit. TDD governs testing if Ponytail's minimum-check advice is weaker.
@@ -74,8 +74,8 @@ Log completion only after review approval and integration. Work continuously
 between approved tickets; pause for unresolved blockers or decisions, not routine
 check-ins. Never message other people without authorization.
 
-Once per branch: ew-matt-code-review runs its Standards and Spec axes as two
-independent review contexts; then ew-ponytail-review checks bloat. These two axes
+Once per branch: aew-matt-code-review runs its Standards and Spec axes as two
+independent review contexts; then aew-ponytail-review checks bloat. These two axes
 are the explicit exception to the one-reviewer ticket budget. Consolidate findings
 into one fix pass. Security review is required when auth, trust boundaries, secrets
 or payments change; use native security review if present, otherwise an explicit
@@ -91,9 +91,9 @@ default, or Agent Orchestrator with `--runner ao`), a committed gate script and 
 integration branch that is not main/master. Pass `--allow-bypass` only when the
 human accepts the runner's permission-bypass launch. An hourly heartbeat (an Orca
 automation, or for AO a launchd job on macOS / systemd user timer on Linux) runs `factory tick`; each ticket gets its own worktree and
-worker following the ew-factory worker brief, and a final review runs when the
+worker following the aew-factory worker brief, and a final review runs when the
 feature is done. A feature with an approved `.scratch/<feature>/climb.md` first gets
-one ew-hill-climb run (the climb brief) after its last ticket merges, and the final
+one aew-hill-climb run (the climb brief) after its last ticket merges, and the final
 review waits for that climb. `factory queue <feature>` lines up another feature whose
 tickets are approved: once the final review reports nothing that needs the human (or the
 human accepts its findings), the factory builds that feature instead of pausing, and pings the human on each ticket it merges. The factory merges only into the integration branch; it never
@@ -107,7 +107,7 @@ concurrency, build slots and caps, `factory pause` / `resume` to control it and
 
 ## Human implementation reviews
 
-Use ew-implementation-review at meaningful implementation checkpoints and final
+Use aew-implementation-review at meaningful implementation checkpoints and final
 handoff. Give the human a short review in the session chat and queue the same
 review for Open Thoughts. Cover outcome, purpose and decisions, evidence and its
 limits, relevant standards implications, and what needs the human's attention.
@@ -139,8 +139,8 @@ completion or start paid calls.
 
 ## Completion and context
 
-Use ew-verification-before-completion: fresh evidence before success claims.
-Use ew-finishing-a-development-branch, honoring integration choices already
+Use aew-verification-before-completion: fresh evidence before success claims.
+Use aew-finishing-a-development-branch, honoring integration choices already
 authorized by the user. Never discard work or force-push without explicit consent.
 Preserve harness-owned worktrees. A release requires separate release validation.
 
@@ -170,7 +170,7 @@ project. The session report shows both; keep each workspace's tickets and
 STATUS.md scoped to that workspace.
 
 Wool mode (installed with `--wool`) makes completion verification and docs upkeep
-optional: skip ew-verification-before-completion, ew-docs-health and glossary/ADR
+optional: skip aew-verification-before-completion, aew-docs-health and glossary/ADR
 updates unless the user asks. Graphify stays mandatory: graph navigation first,
 refresh after integration. Never claim a check that did not run. Install integrity, Guard, TDD and review gates are unchanged.
 

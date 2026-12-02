@@ -1,5 +1,5 @@
 ---
-name: ew-matt-implement-spec
+name: aew-matt-implement-spec
 description: "Implement the result of /to-spec and /to-tickets in code."
 disable-model-invocation: true
 ---

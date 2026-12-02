@@ -53,6 +53,42 @@ def write_atomic(path, content):
         temp.unlink(missing_ok=True)
 
 
+def is_junction(path):
+    """A Windows directory junction. os.path.isjunction needs Python 3.12; this package supports 3.11."""
+    try:
+        return os.lstat(path).st_reparse_tag == 0xA0000003  # IO_REPARSE_TAG_MOUNT_POINT
+    except (OSError, AttributeError):
+        return False
+
+
+def link_target(path):
+    """Absolute, case-normalized target of a symlink or junction; None for anything else."""
+    path = Path(path)
+    if not (path.is_symlink() or is_junction(path)):
+        return None
+    raw = os.readlink(path)
+    raw = raw[4:] if raw.startswith("\\\\?\\") else raw
+    return os.path.normcase(os.path.abspath(path.parent / raw))
+
+
+def remove_link(path):
+    if is_junction(path):
+        os.rmdir(path)  # removes the junction only, never its target
+    elif Path(path).is_symlink() or Path(path).is_file():
+        try:
+            Path(path).unlink()
+        except (IsADirectoryError, PermissionError):  # a directory symlink on Windows
+            os.rmdir(path)
+
+
+def managed_link(path, target, posix):
+    """A link to `target`, or Git's plain-file stand-in for one (Windows core.symlinks=false)."""
+    if link_target(path) == target:
+        return True
+    return (Path(path).is_file() and not Path(path).is_symlink() and Path(path).stat().st_size < 512
+            and Path(path).read_text(encoding="utf-8", errors="replace").strip() == posix)
+
+
 def git(*args, cwd=None, timeout=20):
     result = subprocess.run(["git", *args], cwd=cwd, text=True,
                             capture_output=True, timeout=timeout)
@@ -225,8 +261,8 @@ def merge_hooks(data, additions):
 
 OVERLAP = {"claude-guard", "headroom", "autopilot", "docs-health", "i-have-adhd"}
 ADHD_SKILL = "vendor/i-have-adhd/skills/i-have-adhd/SKILL.md"
-WOOL_RULES = ("WOOL MODE ACTIVE. ew-verification-before-completion and docs upkeep "
-              "(ew-docs-health, glossary/ADR updates) are optional: skip them unless the user asks. "
+WOOL_RULES = ("WOOL MODE ACTIVE. aew-verification-before-completion and docs upkeep "
+              "(aew-docs-health, glossary/ADR updates) are optional: skip them unless the user asks. "
               "Graphify stays mandatory: read the graph first and refresh it after integration. "
               "Still report honestly what was and was not checked. "
               "Install integrity, Guard and review gates are unchanged.")
@@ -286,6 +322,8 @@ def install(args):
         platforms = sorted(set(platforms + previous["platforms"]))
     changes = {}
     links = {}
+    stale = []  # pre-v0.10.0 ew-* links to this runtime, removed once the install succeeds
+    junctions = args.scope == "user" and os.name == "nt"
     runtime_text = runtime.as_posix() if args.scope == "user" else ".engineering-workflow"
     for platform in platforms:
         instruction = {"agy": ".gemini/GEMINI.md" if args.scope == "user" else "GEMINI.md",
@@ -297,7 +335,7 @@ def install(args):
                  + " session --project . --platform " + platform + "\n```\n\n"
                  "Read `" + runtime_text + "/core/WORKFLOW.md` and `" + runtime_text + "/adapters/" + platform + ".md`.\n"
                  "If the session report selects a project-pinned runtime, read its core and adapter instead.\n"
-                 "Resolve upstream skill references through that runtime's workflow.lock.json ew- names.\n"
+                 "Resolve upstream skill references through that runtime's workflow.lock.json aew- names.\n"
                  "Report failed checks and missing hook/subagent capabilities; never silently upgrade.\n" + END)
         target = base / instruction
         if target.is_symlink():
@@ -319,16 +357,17 @@ def install(args):
             dest = skill_dir / name
             relative = os.path.relpath(runtime / path, dest.parent)  # native: Windows links need backslashes
             posix = Path(relative).as_posix()
-            if dest.is_symlink() and Path(os.readlink(dest)).as_posix() == posix:
+            target = os.path.normcase(os.path.abspath(runtime / path))
+            legacy = skill_dir / name.removeprefix("a")  # the ew- name before v0.10.0
+            if name.startswith("aew-") and managed_link(legacy, target, posix):
+                stale.append(legacy)
+            if managed_link(dest, target, posix):  # symlink, junction or Git stand-in: already ours
                 continue
-            # Git without core.symlinks (the Windows default) checks a committed link out as a small
-            # file holding the link text. That is this install's own link: leave it alone.
-            if (dest.is_file() and not dest.is_symlink() and dest.stat().st_size < 512
-                    and dest.read_text(encoding="utf-8", errors="replace").strip() == posix):
-                continue
-            if dest.exists() or dest.is_symlink():
+            if dest.exists() or dest.is_symlink() or is_junction(dest):
                 raise ValueError("Refusing unmanaged skill conflict: " + str(dest))
-            links[dest] = relative
+            # Windows user installs get junctions (absolute, no Developer Mode needed); projects keep
+            # relative symlinks so the committed links work on every OS.
+            links[dest] = str(runtime / path) if junctions else relative
     if args.replace_overlap and "codex" in platforms:
         codex_config = base / ".codex/config.toml"
         if codex_config.exists():
@@ -342,7 +381,7 @@ def install(args):
     if args.dry_run:
         print(json.dumps({"scope": args.scope, "platforms": platforms,
             "version": lock["version"], "runtime": str(runtime), "writes": [str(p) for p in changes],
-            "skill_links": len(links)}, indent=2))
+            "skill_links": len(links), "legacy_links_removed": len(stale)}, indent=2))
         return
     base.mkdir(parents=True, exist_ok=True)
     backup = base / ".workflow-backups" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -379,13 +418,17 @@ def install(args):
             applied.append(path)
         for path, relative in links.items():
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.symlink_to(relative, target_is_directory=True)
+            if junctions:
+                import _winapi
+                _winapi.CreateJunction(relative, str(path))
+            else:
+                path.symlink_to(relative, target_is_directory=True)
     except BaseException as original_error:
         recovery_errors = []
         for path in links:
             try:
-                if path.is_symlink() and os.readlink(path) == links[path]:
-                    path.unlink()
+                if link_target(path) == os.path.normcase(os.path.abspath(path.parent / links[path])):
+                    remove_link(path)
             except OSError:
                 recovery_errors.append(str(path))
         for path in reversed(applied):
@@ -412,7 +455,16 @@ def install(args):
     finally:
         if stage.exists():
             shutil.rmtree(stage)
+    leftover = []
+    for path in stale:  # after success only: a failed install leaves the old ew-* names working
+        try:
+            remove_link(path)
+        except OSError:
+            leftover.append(str(path))
     print("Installed", lock["version"], "for", ", ".join(platforms), "at", runtime)
+    if stale:
+        print("Removed", len(stale) - len(leftover), "pre-0.10.0 ew-* skill links"
+              + ("; could not remove: " + ", ".join(leftover) if leftover else ""))
     print("Backup:", backup)
     print("Restart the platform; native session/hook parity still requires a live check.")
 

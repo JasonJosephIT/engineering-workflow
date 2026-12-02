@@ -14,7 +14,7 @@ run_shell_command to Bash; deny/ask becomes Gemini deny, without printing comman
 contents. AfterAgent continuation returns deny with a correction prompt only for
 an explicitly active goal, bounded to 30 retries. Native permissions remain active.
 
-Use ew-implementation-review at implementation checkpoints: show the short human
+Use aew-implementation-review at implementation checkpoints: show the short human
 review in chat and queue it with `review upsert --platform gemini`. Full Gemini
 transcripts are deferred; keep available session references without claiming
 complete capture. Sync writes only to the local private Daydreamer bundle; cloud

@@ -1,5 +1,5 @@
 ---
-name: ew-fable
+name: aew-fable
 description: Fable 5.2 adapter for this workflow. Use when the session model, a subagent or a factory worker is Fable 5.2 (`claude-fable-5-2`), when writing a brief or ticket a Fable agent will run, or when the user says "gauntlet loop".
 ---
 
@@ -39,7 +39,7 @@ comes back wrong, rewrite the wish before rerunning it.
    examples, then for work in that league.
 3. **Make done a proof.** Name the evidence that must come back: the command and
    its output, a reviewer's verdict, or a blind comparison against a reference.
-   This is ew-verification-before-completion written into the brief.
+   This is aew-verification-before-completion written into the brief.
 4. **Give ownership.** Write "you own this" and name what is owned: the ticket's
    scope, inside the permissions the agent already has.
 5. **Give reasons when steering.** Feedback names what is wrong and why. A bare
@@ -62,11 +62,11 @@ what the reference is, and what proof ends the work.
 
 ## Gauntlet loop
 
-A gauntlet loop is ew-hill-climb for a goal a program cannot score (visual
+A gauntlet loop is aew-hill-climb for a goal a program cannot score (visual
 quality, realism, "in the same league as X"). The metric is a blind judge.
 
 1. Fix the **reference**: real examples of the target. Lock it and the judge
-   prompt as ew-hill-climb locks a harness.
+   prompt as aew-hill-climb locks a harness.
 2. Each round, a fresh subagent that has seen none of the work gets our output
    and a reference, unlabelled, and answers: which is the real one, and what is
    the biggest gap in the other?

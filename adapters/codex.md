@@ -1,6 +1,6 @@
 # Codex adapter
 
-Load the user/project AGENTS.md bootstrap and shared WORKFLOW.md. Discover ew-
+Load the user/project AGENTS.md bootstrap and shared WORKFLOW.md. Discover aew-
 skills under .agents/skills. Use native skill invocation, or read SKILL.md directly.
 Delegate with fresh contexts when the platform provides subagents; do not use
 another chat as an agent without explicit authorization. Use available Codex model
@@ -15,7 +15,7 @@ Cloud orchestration may not support local command hooks even with local tools.
 Use explicit session checks, guard checks, and verification when hooks are absent;
 report Guard as advisory rather than enforced and continuation as manual.
 
-Use ew-implementation-review at implementation checkpoints: show the short human
+Use aew-implementation-review at implementation checkpoints: show the short human
 review in chat and queue it with `review upsert --platform codex`. Full Codex
 transcripts are deferred; preserve available session references without claiming
 complete capture. Local `review sync` writes the private Daydreamer bundle; cloud

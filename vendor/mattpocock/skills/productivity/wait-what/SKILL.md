@@ -1,5 +1,5 @@
 ---
-name: ew-matt-wait-what
+name: aew-matt-wait-what
 description: "Stop. That last message did not land: re-pitch it."
 disable-model-invocation: true
 ---

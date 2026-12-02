@@ -55,7 +55,7 @@ def main(argv):
     run(["python3", str(runtime / "workflow.py"), "verify"])
     ref = refs[0] if refs else newest_tag(state["repository"])
     print(f"Installed {state['version']} ({state['source_commit'][:7]}); updating to {ref}")
-    src = Path(tempfile.mkdtemp(prefix="ew-update-")) / "src"
+    src = Path(tempfile.mkdtemp(prefix="aew-update-")) / "src"
     run(["git", "clone", "-q", "--branch", ref, state["repository"], str(src)])
     version = (src / "VERSION").read_text().strip()
     run(["python3", "-B", "-m", "unittest", "discover", "-s", "tests"], cwd=src)

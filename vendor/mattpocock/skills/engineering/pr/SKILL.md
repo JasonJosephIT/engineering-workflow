@@ -1,5 +1,5 @@
 ---
-name: ew-matt-pr
+name: aew-matt-pr
 description: "Use when writing a PR body."
 metadata:
   credits:

@@ -53,16 +53,16 @@
 <text class="t" x="295" y="142" text-anchor="middle">SDD</text>
 <text class="s" x="295" y="158" text-anchor="middle">this session</text>
 <rect class="box orca" x="380" y="120" width="130" height="56" rx="8"/>
-<text class="t" x="445" y="139" text-anchor="middle">ew-factory</text>
+<text class="t" x="445" y="139" text-anchor="middle">aew-factory</text>
 <text class="s" x="445" y="153" text-anchor="middle">Orca · hourly · 3 at once</text>
 <text class="s" x="445" y="167" text-anchor="middle">cards · Needs-Human</text>
 <path class="ln" d="M300,94 V118" marker-end="url(#ah)"/>
 <path class="ln" d="M440,94 V118" marker-end="url(#ah)"/>
 <rect class="box agent" x="230" y="200" width="280" height="96" rx="8"/>
 <text class="t" x="370" y="220" text-anchor="middle">Ticket worker (own worktree)</text>
-<text class="s" x="370" y="238" text-anchor="middle">ew-ponytail → ew-matt-tdd</text>
+<text class="s" x="370" y="238" text-anchor="middle">aew-ponytail → aew-matt-tdd</text>
 <text class="a" x="370" y="254" text-anchor="middle">graphify context pack · design-director if UI</text>
-<text class="s" x="370" y="270" text-anchor="middle">ew-matt-diagnosing-bugs on failures</text>
+<text class="s" x="370" y="270" text-anchor="middle">aew-matt-diagnosing-bugs on failures</text>
 <text class="s" x="370" y="286" text-anchor="middle">turn cap 100 · 90 min</text>
 <path class="ln" d="M295,176 V198" marker-end="url(#ah)"/>
 <path class="ln" d="M445,176 V198" marker-end="url(#ah)"/>
@@ -99,10 +99,10 @@
 <!-- Shared state + dashboard -->
 <rect class="box" x="230" y="330" width="280" height="44" rx="8"/>
 <text class="t" x="370" y="350" text-anchor="middle">Per-ticket state files</text>
-<text class="s" x="370" y="365" text-anchor="middle">written by EW hooks · SDD and factory alike</text>
+<text class="s" x="370" y="365" text-anchor="middle">written by AEW hooks · SDD and factory alike</text>
 <path class="ln" d="M370,296 V328" marker-end="url(#ah)"/>
 <rect class="box addon" x="230" y="396" width="280" height="44" rx="8"/>
-<text class="t" x="370" y="416" text-anchor="middle">ew-flightdeck dashboard</text>
+<text class="t" x="370" y="416" text-anchor="middle">aew-flightdeck dashboard</text>
 <text class="s" x="370" y="431" text-anchor="middle">tickets · architect · main · last prompt</text>
 <path class="ln" d="M370,374 V394" marker-end="url(#ah)"/>
 
@@ -114,7 +114,7 @@
 <text class="a" x="110" y="361" text-anchor="middle">multi-model-review</text>
 <text class="a" x="110" y="377" text-anchor="middle">codebase-explainer</text>
 <text class="a" x="110" y="393" text-anchor="middle">design-genius</text>
-<text class="a" x="110" y="409" text-anchor="middle">ew-flightdeck</text>
+<text class="a" x="110" y="409" text-anchor="middle">aew-flightdeck</text>
 <text class="s" x="110" y="430" text-anchor="middle">workflow.py pack: per project</text>
 
 <!-- Legend -->

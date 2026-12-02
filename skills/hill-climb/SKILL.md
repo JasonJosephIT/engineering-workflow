@@ -1,5 +1,5 @@
 ---
-name: ew-hill-climb
+name: aew-hill-climb
 description: Turn an engineering goal into a scored check, then loop change → measure → keep or revert until the score hits a target. Use when the user says "hill climb", "keep going until it passes", "make this N× faster / smaller / cheaper", "cut the tokens / context / payload", "get the eval to 100%", or wants an agent to optimize against a number; the factory's climb brief also runs it. For design quality, which has no programmatic score, use design-critique council mode instead.
 argument-hint: "<goal> [target]"
 ---
