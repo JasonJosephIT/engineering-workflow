@@ -97,15 +97,15 @@ register_tier2(
 )
 
 register_tier2(
-    r"git\s+push\s+.*-f\b",
+    r"""git\s+push\s+(?:.*\s)?(?:-[a-zA-Z]*f[a-zA-Z]*\b|["']?\+\w)""",
     "git",
-    "Force push (-f) can destroy remote history.",
+    "Force push (-f or +refspec) can destroy remote history.",
     "Use --force-with-lease instead: it fails if someone else pushed.",
 )
 
 # Git discard changes
 register_tier2(
-    r"git\s+reset\s+--hard",
+    r"git\s+reset\s+(?:.*\s)?--hard",
     "git",
     "git reset --hard destroys uncommitted changes.",
     "Use 'git stash' first to save changes, then reset.",
@@ -251,6 +251,15 @@ register_tier2(
     r"rm\s+.*--recursive.*--force|rm\s+.*--force.*--recursive",
     "filesystem",
     "rm --recursive --force is destructive.",
+    "List the directory contents first, then ask the user to confirm deletion.",
+)
+
+# PowerShell: Remove-Item or an alias, with both -Recurse and -Force (any prefix)
+register_tier2(
+    r"(?i)(?<![\w.-])(?:Remove-Item|ri|rm|rd|rmdir|del|erase)(?![\w.-])"
+    r"(?=.*\s-r[ecurs]*(?![\w-]))(?=.*\s-fo[rce]*(?![\w-]))",
+    "filesystem",
+    "Remove-Item -Recurse -Force is destructive and irreversible.",
     "List the directory contents first, then ask the user to confirm deletion.",
 )
 
@@ -432,22 +441,16 @@ register_allowlist(r"git\s+clean\s+--dry-run")
 register_allowlist(r"git\s+push\s+.*--force-with-lease")
 register_allowlist(r"git\s+push\s+.*--force-if-includes")
 
-# rm -rf on a temp directory is allowed, but ONLY when a temp path is the sole
-# target of the statement (nothing rides along) and has no '..' escape out of the
-# temp dir. _TEMP_TAIL enforces both: reject '..', then require end-of-segment so
-# a second target like '/etc' cannot slip past on the same rm.
-_TEMP_DIR = r'(?:/tmp/|/var/tmp/|"?\$\{?TMPDIR\}?/?)'
-_TEMP_TAIL = r"(?!\S*\.\.)\S*\s*$"
-_RM_RECURSIVE_FORMS = (
-    r"-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*",
-    r"-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*",
-    r"(?:-[a-zA-Z]+\s+){0,6}-[rR]\s+(?:-[a-zA-Z]+\s+){0,6}-f",
-    r"(?:-[a-zA-Z]+\s+){0,6}-f\s+(?:-[a-zA-Z]+\s+){0,6}-[rR]",
-    r"--recursive\s+--force",
-    r"--force\s+--recursive",
-)
-for _flags in _RM_RECURSIVE_FORMS:
-    register_allowlist(rf"rm\s+(?:{_flags})\s+{_TEMP_DIR}{_TEMP_TAIL}")
+# A delete is allowed when EVERY target is inside a temp directory and has no
+# '..' escape or substitution: only flags, temp paths and redirects may follow
+# the verb. A comma is refused, since PowerShell reads `a,b` as two targets.
+_TEMP = (r"(?:/tmp/|/var/tmp/|\$\{?TMPDIR\}?|\$env:TEMP\b"
+         r"""|[A-Za-z]:[\\/]Users[\\/][^\\/\s"']+[\\/]AppData[\\/]Local[\\/]Temp[\\/])""")
+_FLAGS = r"(?:\s+(?:-(?:ErrorAction|ea)\s+\w+|-[a-z-]+(?::\$\w+)?))*"
+register_allowlist(
+    r"(?i)(?<![\w.-])(?:rm|ri|rd|rmdir|del|erase|Remove-Item)" + _FLAGS
+    + r"""(?:\s+["']?""" + _TEMP + r"(?:(?!\.\.|\$\()[^\s,;|&<>`])*" + _FLAGS + r")+"
+    + r"(?:\s*\d?>+\s*(?:&\d|/dev/null|\$null))*\s*$")
 
 # Docker dry runs
 register_allowlist(r"docker\s+system\s+prune\s+.*--dry-run")

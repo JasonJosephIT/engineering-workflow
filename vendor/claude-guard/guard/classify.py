@@ -2,40 +2,58 @@
 # ABOUTME: Distinguishes executed code from string literals, comments, and safe arguments.
 import re
 
-# Variable assignment: VAR="value" — the quoted string is data, not code.
-_VAR_ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=$')
+# Variable assignment: VAR="value" or PowerShell $var = "value" — data, not code.
+_VAR_ASSIGNMENT = re.compile(r'(?:[A-Za-z_]\w*=|\$[\w:]+\s*=\s*)$')
 
-# Commands whose arguments are data, not code. Patterns in their quoted
-# arguments should not trigger the guard.
+# Commands whose arguments are data, not code (compared lower-case). Patterns in
+# their quoted arguments and heredoc bodies should not trigger the guard.
 _SAFE_WRAPPERS = {
-    "echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "ag",
+    "echo", "printf", "cat", "grep", "egrep", "fgrep", "rg", "ag", "jq",
     "sed", "awk", "head", "tail", "less", "more", "wc",
-    "tee", "sort", "uniq", "cut", "tr", "xargs",
+    "tee", "sort", "uniq", "cut", "tr",
     "test", "[",
+    "write-host", "write-output", "select-string",
 }
 
 # Flags whose arguments are data, not code. Quoted strings following
 # these flags are blanked before pattern matching.
-_DATA_FLAGS = {"-m", "--message", "--notes", "--body", "--title"}
+_DATA_FLAGS = {"-m", "-am", "--message", "--notes", "--body", "--title",
+               "--prompt", "--note", "--checkpoint", "--needs-input", "--done"}
 
 # `bash -c "..."` and `eval "..."` are not matched here. Because bash/sh/eval are
 # not safe wrappers, get_effective_command leaves their quoted argument intact, so
 # any dangerous pattern inside is caught by the Tier 1 / Tier 2 rules directly.
 
-# Pipe-to-shell: output piped to an interpreter that reads stdin as code.
-# Matches a bare interpreter or one taking flags (e.g. `| bash -s`, `| sudo bash`,
-# `| python3 -`). The negative lookahead lets a script-file argument through, so
-# `cat data | python3 process.py` (piping data into a script) is not flagged.
+# Pipe-to-shell: output piped to something that runs stdin as code. A shell is
+# let through only when given a script file; an interpreter also when given its
+# own program (-c, -m, -e, -p) that does not exec/eval, or asked for its version.
 _PIPE_TO_SHELL = re.compile(
-    r'\|\s*(?:sudo\s+|doas\s+)?'
-    r'(?:bash|sh|zsh|dash|python3?|node|ruby|perl)'
-    r'\b(?!\s+[^\s|;&<>-])'
+    r'(?<!\|)\|&?(?!\|)\s*(?:(?:sudo|doas|env)\s+(?:-\S+\s+|\w+=\S*\s+)*)?(?:[\w./-]*/)?'
+    r'(?:(?i:iex|invoke-expression)(?![\w.-])'
+    r'|(?i:bash|sh|zsh|dash|pwsh|powershell)(?![\w.-])(?![ \t]+(?!\d?[<>])[^\s|;&<>)"\'-])'
+    r'|python[\d.]*(?![\w.-])(?!(?:[ \t]+-[IuBEsSOqb]+)*[ \t]+'
+    r'(?:-[IuBEsSOqb]*[cm](?![^\n]*\b(?:exec|eval)\s*\()|--version\b|-V\b|(?!\d?[<>])[^\s|;&<>)"\'-]))'
+    r'|node(?![\w.-])(?!(?:[ \t]+--?[\w-]+)*?[ \t]+'
+    r'(?:(?:-[ep]|--eval|--print)\b(?![^\n]*\beval\s*\()|--version\b|-v\b|(?!\d?[<>])[^\s|;&<>)"\'-]))'
+    r'|(?:ruby|perl)(?![\w.-])(?!(?:[ \t]+-[\w:=,]+)*?[ \t]+'
+    r'(?:-[a-zA-Z]*[eE]|--version\b|-v\b|(?!\d?[<>])[^\s|;&<>)"\'-])))'
 )
 
-# Process substitution with network download: shell <(curl/wget ...)
-# Executes arbitrary remote code, functionally identical to pipe-to-shell
+# A shell, eval or script run somewhere in the command: a heredoc written above may be what it runs.
+_RUNS_SCRIPT = re.compile(
+    r'(?m)(?:^|[;&|(]|\b(?:then|do)\b)\s*(?:(?:sudo|env)\s+)?'
+    r'(?:(?:bash|sh|zsh|dash|source|eval|\.)\s|\./|\S*\.sh\b|(?:python[\d.]*|node|ruby|perl)\s+(?!-)\S)')
+
+# <<WORD, <<-'WORD' (not the <<< here-string)
+_HEREDOC = re.compile(r"""<<(?<!<<<)-?(?!<)[ \t]*(['"]?)([A-Za-z_]\w*)\1""")
+
+# Download-and-run without a pipe: shell <(curl ...), sh -c "$(curl ...)",
+# iex (irm ...). Executes arbitrary remote code, identical to pipe-to-shell.
 _PROCESS_SUB_DOWNLOAD = re.compile(
     r'(?:bash|sh|zsh|dash|source|\.)\s+<\(.*(?:curl|wget)\s'
+    r'|(?:\b(?:bash|sh|zsh|dash)\s+(?:-\w+\s+)*-c|\beval)\s+["\']?\$\(\s*(?:curl|wget)\b'
+    r'|(?i:(?<![\w-])(?:iex|invoke-expression|\[scriptblock\]::create)(?![\w-]).*'
+    r'(?<![\w-])(?:irm|iwr|curl|wget|invoke-webrequest|invoke-restmethod|downloadstring)(?![\w-]))'
 )
 
 # Inline interpreter patterns: python -c, ruby -e, perl -e, node -e
@@ -52,152 +70,123 @@ _LANG_DESTRUCTIVE = [
     # Perl
     re.compile(r'unlink|rmdir|rmtree|File::Path'),
     # Node.js
-    re.compile(r'rmSync|rmdirSync|unlinkSync|rm\s*\(|rimraf'),
+    re.compile(r'rmSync|rmdirSync|unlinkSync|\brm\s*\(|rimraf'),
     # PHP
     re.compile(r'unlink|rmdir|array_map.*unlink'),
 ]
 
 
-def find_quoted_regions(command: str) -> list[tuple[int, int, str]]:
-    """Find all quoted regions in a command.
-
-    Returns list of (start, end, quote_char) tuples.
-    Handles single quotes (no escaping) and double quotes (backslash escaping).
-    """
-    regions = []
-    i = 0
-    while i < len(command):
-        ch = command[i]
-        if ch == "'":
-            # Single quote: ends at next single quote, no escaping
-            end = command.find("'", i + 1)
-            if end == -1:
-                end = len(command)
-            regions.append((i, end + 1, "'"))
-            i = end + 1
-        elif ch == '"':
-            # Double quote: ends at next unescaped double quote
-            j = i + 1
-            while j < len(command):
-                if command[j] == '\\':
-                    j += 2
-                elif command[j] == '"':
-                    break
-                else:
-                    j += 1
-            regions.append((i, j + 1, '"'))
-            i = j + 1
-        else:
-            i += 1
-    return regions
-
-
-def find_comment_start(command: str, quoted: list[tuple[int, int, str]]) -> int | None:
-    """Find the position of unquoted # (comment start).
-
-    Returns the index of # or None if no comment found.
-    """
-    for i, ch in enumerate(command):
-        if ch == '#':
-            # Check if this # is inside any quoted region
-            in_quote = any(start <= i < end for start, end, _ in quoted)
-            if not in_quote:
-                return i
-    return None
-
-
-def _preceding_word(command: str, pos: int) -> str:
-    """Get the word immediately before position pos, skipping whitespace."""
-    i = pos - 1
-    while i >= 0 and command[i] in ' \t':
-        i -= 1
-    end = i + 1
-    while i >= 0 and command[i] not in ' \t;|&':
-        i -= 1
-    return command[i + 1:end]
-
-
-def _preceding_context(command: str, pos: int) -> str:
-    """Get the text before position pos for context analysis."""
-    return command[:pos].rstrip()
-
-
-def is_safe_wrapper_arg(command: str, region_start: int) -> bool:
-    """Check if a quoted region is an argument to a safe wrapper command.
-
-    Looks at the command context before the quoted string to determine
-    if it's an argument to echo, printf, grep, git commit -m, etc.
-    """
-    preceding = _preceding_context(command, region_start)
-
-    # Check for data flags (-m, --message, --notes, --body, --title)
-    for flag in _DATA_FLAGS:
-        if preceding.endswith(flag):
-            return True
-
-    # Check for variable assignment: VAR="value"
-    if _VAR_ASSIGNMENT.search(preceding):
+def _is_data(preceding: str) -> bool:
+    """Is what follows `preceding` (the current statement so far) only data?"""
+    words = preceding.split()
+    if not words:
+        return False
+    if words[-1] in _DATA_FLAGS or _VAR_ASSIGNMENT.search(preceding[-200:]):
         return True
-
-    # Get the first word of the current command segment
-    # Split on command separators to find the current segment
-    segment_start = 0
-    for sep in [' && ', ' || ', '; ']:
-        last = preceding.rfind(sep)
-        if last >= 0:
-            segment_start = max(segment_start, last + len(sep))
-
-    # Also check pipe (but pipe to bash/sh is a bridge, handled elsewhere)
-    pipe_pos = preceding.rfind(' | ')
-    if pipe_pos >= 0:
-        segment_start = max(segment_start, pipe_pos + 3)
-
-    segment = preceding[segment_start:].strip()
-    first_word = segment.split()[0] if segment.split() else ""
-
-    # Strip path prefix from first word
-    if '/' in first_word:
-        first_word = first_word.rsplit('/', 1)[-1]
-
-    return first_word in _SAFE_WRAPPERS
+    return words[0].rsplit('/', 1)[-1].lower() in _SAFE_WRAPPERS
 
 
-def get_effective_command(command: str) -> str:
-    """Return command with safe quoted strings and comments replaced by spaces.
+def get_effective_command(command: str, powershell: bool = False) -> str:
+    """Return command with everything no shell will run replaced by spaces.
 
-    This is the "effective" command text where patterns should be matched.
-    Safe quoted regions (echo args, grep patterns, git -m messages, etc.)
-    are blanked out. Execution bridge arguments are preserved.
+    That is: comments (to the end of their line), quoted arguments that are data
+    and hold no command substitution, and heredoc / here-string bodies that only
+    feed data in a command that runs no script. Anything unclear (unclosed
+    quote or heredoc) stays visible.
     """
-    quoted = find_quoted_regions(command)
-    comment_start = find_comment_start(command, quoted)
-
-    # Build list of regions to blank
-    blank_regions = []
-
-    for start, end, _ in quoted:
-        # Skip quoted regions that are after a comment
-        if comment_start is not None and start >= comment_start:
+    command = command.replace("\r\n", "\n")
+    escape = "`" if powershell else "\\"
+    blank, heredocs, bodies = [], [], []
+    # One frame per open $( or ":
+    # [closer, start of its statement or string, holds $( ), its output is only data]
+    stack = [["", 0, False, True]]
+    i, n = 0, len(command)
+    while i < n:
+        ch, frame = command[i], stack[-1]
+        if ch == escape:
+            i += 2
             continue
-        # Only blank if this is an argument to a safe wrapper
-        if is_safe_wrapper_arg(command, start):
-            blank_regions.append((start, end))
+        if command.startswith("$(", i):
+            for open_frame in stack:
+                open_frame[2] = True
+            code, end = (stack[-2], frame[1]) if frame[0] == '"' else (frame, i)
+            stack.append([")", i + 2, False, code[3] and _is_data(command[code[1]:end])])
+            i += 2
+            continue
+        if frame[0] == '"':
+            if ch == '"':
+                _, start, runs, _ = stack.pop()
+                if not runs and _is_data(command[stack[-1][1]:start]):
+                    blank.append((start, i + 1))
+            elif ch == "`" and not powershell:
+                frame[2] = True  # backtick substitution runs inside double quotes
+            i += 1
+            continue
+        here = powershell and i > frame[1] and command[i - 1] == "@"
+        if ch == '"' and not here:
+            stack.append(['"', i, False, frame[3]])
+        elif ch in "'\"":
+            closer = "\n" + ch + "@" if here else ch
+            end = command.find(closer, i + 1)
+            if end >= 0:
+                end += len(closer)
+                preceding = command[frame[1]:i]
+                data = _is_data(preceding[:-1] if here else preceding)
+                if here:  # a bare here-string is just a value; "@...@" still expands $( )
+                    data = data or (preceding.strip() == "@" and not command[:i - 1].rstrip().endswith("("))
+                    data = data and (ch == "'" or "$(" not in command[i:end])
+                if data:
+                    blank.append((i, end))
+                i = end
+                continue
+        elif ch == "#" and (i == 0 or command[i - 1] in " \t\n;&|()"):
+            end = command.find("\n", i)
+            end = n if end < 0 else end
+            blank.append((i, end))
+            i = end
+            continue
+        elif ch == "<" and not powershell and (match := _HEREDOC.match(command, i)):
+            # Data only if cat/tee (or `-F -`) reads it, nothing is piped on, and
+            # no enclosing command (bash -c "$(cat <<X ...)") would run it.
+            eol = command.find("\n", match.end())
+            preceding = command[frame[1]:i]
+            data = (frame[3] and "|" not in command[match.end():eol]
+                    and not re.search(r"[<>]\(", command[max(frame[1] - 2, 0):eol])
+                    and (preceding.split()[:1] in (["cat"], ["tee"])
+                         or re.search(r"(?:-F|--file|--body-file)[ =]?-\s*$", preceding)))
+            heredocs.append((match.group(2), bool(match.group(1)), data))
+            i = match.end()
+            continue
+        elif ch == "\n" and heredocs:
+            position = i + 1
+            for word, quoted, data in heredocs:
+                end = re.compile(rf"^[ \t]*{word}[ \t]*$", re.M).search(command, position)
+                if not end:
+                    break
+                body = command[position:end.start()]
+                if data and (quoted or ("$(" not in body and "`" not in body)):
+                    bodies.append((position, end.start()))
+                position = end.end()
+            heredocs = []
+            frame[1] = i = position
+            continue
+        elif ch == ")" and frame[0] == ")":
+            stack.pop()
+        elif ch in ";|&()\n":
+            frame[1] = i + 1
+        i += 1
 
-    # Blank comment region
-    if comment_start is not None:
-        blank_regions.append((comment_start, len(command)))
+    def blanked(spans):
+        result = list(command)
+        for start, end in spans:
+            for k in range(start, min(end, n)):
+                if result[k] != "\n":
+                    result[k] = " "
+        # Join continued lines only now: a comment ending in \ must not swallow the next line.
+        return "".join(result).replace(escape + "\n", "  ")
 
-    if not blank_regions:
-        return command
-
-    # Sort by start position and apply blanking
-    blank_regions.sort()
-    result = list(command)
-    for start, end in blank_regions:
-        for i in range(start, min(end, len(result))):
-            result[i] = ' '
-
-    return ''.join(result)
+    effective = blanked(blank + bodies)
+    return blanked(blank) if bodies and _RUNS_SCRIPT.search(effective) else effective
 
 
 def check_execution_bridges(command: str) -> tuple[bool, str] | None:
@@ -206,6 +195,7 @@ def check_execution_bridges(command: str) -> tuple[bool, str] | None:
     Returns (is_dangerous, reason) if a bridge with dangerous content is found,
     or None if no dangerous bridge detected.
     """
+    # `command` is the effective command, so quoted mentions are already blank.
     # Pipe to shell: always dangerous (we can't know what's piped)
     if _PIPE_TO_SHELL.search(command):
         return (True, "Piping output to a shell interpreter executes arbitrary code.")

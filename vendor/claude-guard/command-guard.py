@@ -4,12 +4,12 @@
 """
 Command safety guard for Claude Code.
 
-Intercepts Bash commands before execution and applies a three-tier safety model:
+Intercepts Bash and PowerShell commands before execution and applies a three-tier safety model:
   Tier 1 (Hard Deny): Catastrophic, irreversible operations. Must be run manually.
   Tier 2 (Deny + Redirect): Dangerous but has a safer alternative Claude can use instead.
   Tier 3 (Warn): Handled by credential-scanner.py, not this script.
 
-Pipeline: normalize → bridge check → classify → per-segment (tier1 → allowlist → tier2)
+Pipeline: normalize → classify → bridge check → per-segment (tier1 → allowlist → tier2)
 
 Exit behavior:
   - Exit 0 with deny JSON = block the command
@@ -31,9 +31,8 @@ from guard.explain import trace
 
 # Statement separators. The command is split on these so an allowlisted segment
 # (e.g. `git clean -n`) cannot shield a dangerous one chained after it
-# (e.g. `&& rm -rf /`). Pipes are not separators here — they are handled by the
-# execution-bridge check.
-_SEGMENT_SPLIT = re.compile(r'(?:&&|\|\||;)')
+# (e.g. `&& rm -rf /`). Newlines, pipes and `&` separate statements too.
+_SEGMENT_SPLIT = re.compile(r'&&|\|\||;|\n(?!\s*(?i:WHERE)\b)|\||(?<![>&])&(?![>&])')
 
 
 def segments(text: str):
@@ -50,7 +49,7 @@ def main():
     tool_input = input_data.get("tool_input") or {}
     command = tool_input.get("command", "")
 
-    if tool_name != "Bash" or not isinstance(command, str) or not command:
+    if tool_name not in ("Bash", "PowerShell") or not isinstance(command, str) or not command:
         sys.exit(0)
 
     # Load all pattern packs
@@ -65,8 +64,15 @@ def main():
     else:
         trace("normalize", "No changes")
 
-    # Phase 2: Classify — check execution bridges first (separate from pattern matching)
-    bridge_result = check_execution_bridges(command)
+    # Phase 2: Build effective command (comments and data blanked)
+    effective = get_effective_command(command, tool_name == "PowerShell")
+    if effective != command:
+        trace("classify", f"Effective command: {effective}")
+    else:
+        trace("classify", "Effective command unchanged (no safe regions blanked)")
+
+    # Phase 3: Classify — check execution bridges (separate from pattern matching)
+    bridge_result = check_execution_bridges(normalize(effective))
     if bridge_result:
         is_dangerous, reason = bridge_result
         if is_dangerous:
@@ -74,13 +80,6 @@ def main():
             deny(format_tier1(reason, command))
     else:
         trace("bridge", "No execution bridges detected")
-
-    # Phase 3: Build effective command (safe quoted strings and comments blanked)
-    effective = get_effective_command(command)
-    if effective != command:
-        trace("classify", f"Effective command: {effective}")
-    else:
-        trace("classify", "Effective command unchanged (no safe regions blanked)")
 
     # Phase 4: Tier 1 — catastrophic and allowlist-immune. Matched against the
     # whole effective command (and its normalized form) so a pattern that spans a

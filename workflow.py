@@ -231,7 +231,7 @@ def hook_config(platform, runtime, scope, headroom):
         if platform == "gemini":
             entry["matcher"] = ".*"
         elif event == "PostToolUse":
-            entry["matcher"] = "Bash|exec_command|Write|Edit|NotebookEdit|apply_patch"
+            entry["matcher"] = "Bash|PowerShell|exec_command|Write|Edit|NotebookEdit|apply_patch"
         hooks[event] = [entry]
     return hooks
 
@@ -548,11 +548,12 @@ def goal(args):
     print(json.dumps(data, indent=2))
 
 
-def guard_command(command, root):
+def guard_command(command, root, tool="Bash"):
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
     env.pop("CLAUDE_GUARD_EXPLAIN", None)
     ran = subprocess.run([sys.executable, "-B", str(root / "vendor/claude-guard/command-guard.py")],
-        input=json.dumps({"tool_name": "Bash", "tool_input": {"command": command}}),
+        input=json.dumps({"tool_name": "PowerShell" if tool == "PowerShell" else "Bash",
+                          "tool_input": {"command": command}}),
         capture_output=True, text=True, env=env, timeout=8)
     if ran.returncode:
         raise ValueError("Guard failed; command must not be considered checked")
@@ -601,7 +602,7 @@ def factory_worker(project):
     except Exception: return None  # broad on purpose: the caller refuses the tool call
 
 
-SHELL_TOOLS = ("Bash", "exec_command", "shell_command", "run_shell_command", "run_command")
+SHELL_TOOLS = ("Bash", "PowerShell", "exec_command", "shell_command", "run_shell_command", "run_command")
 
 
 def own_blocked_report(inp, ticket, project):
@@ -694,7 +695,7 @@ def hook(platform, data, event=None):
                 tool in SHELL_TOOLS and own_blocked_report(inp, worker[0], project)):
             decision, reason = "deny", f"Factory turn cap reached; run factory report {worker[0]} blocked"
         elif tool in SHELL_TOOLS and isinstance(command, str):  # the capped report still goes through Guard
-            decision = guard_command(command, runtime)
+            decision = guard_command(command, runtime, tool)
             if decision == "ask" and worker:  # nobody watches a factory worker, so a prompt would wait forever
                 try: factory.flag_permission(project)
                 except Exception: pass  # still deny; tick's caps catch a bad counters file
