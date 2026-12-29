@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import plistlib
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -510,7 +511,7 @@ class FactoryTests(unittest.TestCase):
 
     def test_tick_merge_gate_goes_through_the_queue_and_records_times(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick')
-        self.slow_gate(1)
+        self.slow_gate(3)  # still running when the report arrives, on a busy machine too
         self.git('commit', '-qam', 'Slow gate')
         self.git('merge', '-q', 'build/demo', cwd=self.worktree)
         holder = self.start_gate()
@@ -1851,10 +1852,15 @@ class FactoryTests(unittest.TestCase):
     def test_blockers_under_a_heading_or_on_the_next_lines_are_not_lost(self):
         path = self.project / '.scratch' / 'demo' / 'issues' / '02-other.md'
         for block in ('## Blocked by\n\n- 01\n', '**Blocked by:**\n- 01\n', '- **Blocked By:** 01\n',
-                      '**Blocked by:** none\n**Blocked by:** 01\n'):
+                      '**Blocked by:** none\n**Blocked by:** 01\n', '**Blocked by:** 01\n  - 01\n',
+                      '**Blocked by:** none,\nand 01\n', '**Blocked by:** 01\n\n- 01: the first\n'):
             with self.subTest(block):
                 path.write_text(TICKET.replace('**Blocked by:** None (can start immediately)\n', block))
                 self.assertIn('PROBLEM 02: cannot read Blocked by', self.cli('plan', 'demo', ok=False).stdout)
+        for after in ('**Area:** x\n', '\n- [ ] It works\n', '\n## What\n', ''):  # the next thing in the file, not more blockers
+            with self.subTest(after):
+                path.write_text('**Status:** ready-for-agent\n**Blocked by:** 01\n' + after)
+                self.assertIn('PLAN: OK', self.cli('plan', 'demo').stdout)
 
     def test_an_installed_factory_holds_a_ticket_whose_blockers_it_cannot_read(self):
         self.cli('install', '--feature', 'demo')
@@ -1876,6 +1882,14 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(self.ledger()['02']['state'], 'ready')
         self.finish('01')
         self.assertEqual(self.ledger()['02']['state'], 'working')
+
+    def test_the_heartbeat_wakes_for_a_ticket_it_can_only_hand_to_the_person(self):
+        self.cli('install', '--feature', 'demo'); self.add_ticket('02', blocked='01')
+        self.add_ticket('01', blocked='the owner'); (self.project / '.scratch/demo/issues/01-thing.md').unlink()
+        self.git('add', '-A'); self.git('commit', '-qm', 'one 01')
+        self.cli('precheck'); self.cli('tick')
+        self.assertEqual(self.ledger()['01']['state'], 'needs-you')
+        self.cli('precheck', ok=False)  # the person knows
 
     def test_numbers_that_differ_only_in_zeros_are_the_same_ticket(self):
         self.write_plan({'01': 'None', '001': 'None'})
@@ -1910,6 +1924,26 @@ class FactoryTests(unittest.TestCase):
         entry = self.ledger()['01']
         self.assertEqual((entry['state'], entry['reason']), ('merged', None))
 
+    def test_deleting_the_failing_test_is_no_proof(self):
+        (self.project / 'tests').mkdir(); (self.project / 'tests/a_test.sh').write_text('false\n')
+        self.rules(proof=True); self.ticket_header('**Proof:** `for t in tests/*; do sh "$t" || exit 1; done`')
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.worktree / 'tests/b_test.sh').write_text('true\n'); self.git('rm', '-q', 'tests/a_test.sh', cwd=self.worktree)
+        self.build(); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'proof already passes without the change')
+
+    def test_a_ticket_cannot_rewrite_the_tickets_of_another_feature(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.worktree / '.scratch/later/issues').mkdir(parents=True); self.build('.scratch/later/issues/01-x.md'); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'changes workflow control files: .scratch/later/issues/01-x.md')
+
+    def test_bytes_that_are_not_text_never_crash_the_tick(self):
+        self.gate_script(r"printf 'bad \377 output\n'"); self.rules(max_lines=5)
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        with open(os.fsencode(self.worktree) + b'/odd\xff.txt', 'w') as stream: stream.write('x\n' * 9)
+        self.git('add', '-A', cwd=self.worktree); self.git('commit', '-qm', 'odd', cwd=self.worktree); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], '9 changed lines outside tests, limit 5: split it')
+
     def test_a_leftover_checkout_folder_does_not_block_the_proof(self):
         self.rules(proof=True); self.ticket_header('**Proof:** `test -f thing.txt`')
         self.cli('install', '--feature', 'demo'); self.cli('tick')
@@ -1924,8 +1958,8 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(self.ledger()['01']['reason'], 'changes workflow control files: CLAUDE.md')
         self.cli('requeue', '01'); self.cli('tick')
         self.git('mv', 'old.md', 'CLAUDE.md', cwd=self.worktree)
-        (self.worktree / 'caf\u00e9').mkdir(); self.build('caf\u00e9/AGENTS.md'); self.approve()
-        self.assertEqual(self.ledger()['01']['reason'], 'changes workflow control files: caf\u00e9/AGENTS.md')
+        (self.worktree / 'caf\u00e9').mkdir(); self.build('caf\u00e9/agents.md'); self.approve()  # AGENTS.md on a Mac
+        self.assertEqual(self.ledger()['01']['reason'], 'changes workflow control files: caf\u00e9/agents.md')
 
     def test_a_binary_file_does_not_slip_under_the_line_limit(self):
         self.rules(max_lines=5)
@@ -1982,21 +2016,48 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual((self.worktree / 'late.txt').read_text(), 'late\n')
         self.assertIn('kept', out)
 
-    def test_the_merge_never_combines_with_work_that_came_after_the_checks(self):
-        real = subprocess.run(['which', 'git'], capture_output=True, text=True).stdout.strip()
-        fake = self.fakebin / 'git'  # a person commits on the integration branch just before git moves it
+    def just_before_the_merge(self, command):
+        """A git on PATH that runs `command` (sh, $GIT is the real git) once, right before git moves the integration
+        checkout's files; armed by the file `armed`."""
+        real, fake = shutil.which('git'), self.fakebin / 'git'
         fake.write_text(f"""#!/bin/sh
-if [ "$1" = merge ] && [ "$PWD" = "{self.project}" ] && [ -f "{self.base}/armed" ]; then
-  rm "{self.base}/armed"; echo x > racing.txt; {real} add racing.txt; {real} commit -qm racing
-fi
-exec {real} "$@"
+GIT={real}
+case "$1" in merge|read-tree) if [ "$PWD" = "{self.project}" ] && [ -f "{self.base}/armed" ]; then
+  rm "{self.base}/armed"; {command}
+fi;; esac
+exec $GIT "$@"
 """)
         fake.chmod(0o755)
+
+    def test_a_checkout_switched_to_main_at_the_last_moment_never_gets_the_merge(self):
+        self.git('branch', '-f', 'main', 'build/demo')  # same commit, so git itself sees nothing odd
+        self.just_before_the_merge('$GIT checkout -q main')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); (self.base / 'armed').touch()
+        before = self.git('rev-parse', 'main'); self.approve()
+        self.assertFalse((self.base / 'armed').exists())
+        self.assertEqual(self.git('rev-parse', 'main'), before)
+        self.assertEqual((self.ledger()['01']['state'], self.git('show', 'build/demo:thing.txt')), ('merged', 'built'))
+        self.assertEqual((self.git('branch', '--show-current'), self.git('status', '--porcelain')), ('main', ''))
+
+    def test_local_changes_in_the_way_of_a_merge_are_kept(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.project / 'README.md').write_text('unsaved\n'); self.build('README.md', 'ticket\n')
+        before = self.git('rev-parse', 'build/demo'); self.approve()
+        entry = self.ledger()['01']
+        self.assertEqual((entry['state'], entry['reason']), ('needs-you', 'merge conflict'))
+        self.assertEqual(((self.project / 'README.md').read_text(), self.git('rev-parse', 'build/demo')), ('unsaved\n', before))
+        self.git('checkout', '-q', '--', 'README.md'); (self.project / 'notes.txt').write_text('mine\n')  # not in the way
+        self.cli('approve', '01')
+        self.assertEqual(self.git('status', '--porcelain'), '?? notes.txt')
+
+    def test_the_merge_never_combines_with_work_that_came_after_the_checks(self):
+        self.just_before_the_merge('echo x > racing.txt; $GIT add racing.txt; $GIT commit -qm racing')
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); (self.base / 'armed').touch()
         self.approve()
         self.assertFalse((self.base / 'armed').exists())
         self.assertEqual(self.ledger()['01']['reason'], 'build/demo moved during the gate')
         self.assertFalse((self.project / 'thing.txt').exists())
+        self.assertEqual(self.git('status', '--porcelain'), '')
         self.cli('approve', '01')
         self.assertEqual(self.ledger()['01']['state'], 'merged')
 

@@ -41,7 +41,7 @@ CLIMB = "climb"  # the ledger id of the feature's hill-climb, run after every ti
 REVIEW = "review"  # the ledger id of the feature's final review, run last; it merges nothing
 WORKTREES = (STATE, "factory", "worktrees")
 CONTROL_DIRS = {".engineering-workflow", ".claude", ".codex", ".agents", ".gemini"}
-CONTROL_FILES = {"CLAUDE.md", "AGENTS.md", "GEMINI.md", ".gitignore", ".gitattributes", ".gitmodules"}
+CONTROL_FILES = {"claude.md", "agents.md", "gemini.md", ".gitignore", ".gitattributes", ".gitmodules"}  # in lower case: macOS and Windows ignore it
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
@@ -455,9 +455,13 @@ def radius_of(fields):
 def blockers(path, fields):
     """The ticket ids in "Blocked by": NN or NN-slug, split by commas, with remarks in parentheses. None when the
     line says anything else: a blocker that is dropped starts its ticket too early."""
-    text, lines = fields.get("Blocked by"), re.findall(r"(?im)^\W*blocked by\W*?(?::|$)", path.read_text(encoding="utf-8"))
+    whole = path.read_text(encoding="utf-8")
+    text, lines = fields.get("Blocked by"), list(re.finditer(r"(?im)^\W*blocked by\W*?(?::|$)", whole))
     if text is None: return None if lines else []  # a heading, a list under the line or another spelling
-    if len(lines) > 1: return None  # only the first line would count
+    if len(lines) != 1: return None  # only the first line would count
+    below = whole[lines[0].end():].split("\n", 1)[1:]  # it ends at a blank line, a field or a heading, and no list of tickets follows
+    if below and not re.match(r"[ \t]*(\n|$)|\**[A-Z][A-Za-z ]*:|#|---", below[0]): return None
+    if below and re.match(r"\s*[-*+]\s*\[?[#T]*\d{2,4}\b", below[0]): return None
     if re.fullmatch(r"none\b\s*([(.;:\u2013\u2014-].*)?", text, re.I): return None if re.search(r"\bT?\d{2,4}\b", text) else []
     entries = [re.fullmatch(r"\s*T?(\d{2,4})(-(?!T?\d+(-|$))[\w.-]+)?\s*", entry)
                for entry in re.sub(r"\([^()]*\)", " ", text).strip().removesuffix(".").split(",")]
@@ -662,7 +666,7 @@ def tick_lock(directory, wait=None):
 
 def run_bash(args, cwd, minutes):
     """Run bash in cwd, in its own process group; (stdout, stderr, exit code), killed after `minutes` (code None)."""
-    bash = subprocess.Popen(["bash", *args], cwd=cwd, text=True, stdout=subprocess.PIPE,
+    bash = subprocess.Popen(["bash", *args], cwd=cwd, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, start_new_session=True)
     try:
         return (*bash.communicate(timeout=minutes * 60), bash.returncode)
@@ -838,8 +842,8 @@ def control_files(state, entry):
     """A needs-you reason when the ticket changes files that steer the factory or later agents, else None."""
     changed = changed_paths(state["integration_checkout"], entry["base"], entry["tip"])
     if changed is None: return "could not list the ticket's changes"
-    hits = [p for p in changed if CONTROL_DIRS & set(Path(p).parts) or Path(p).name in CONTROL_FILES
-            or p.startswith(f".scratch/{state['feature']}/")]
+    hits = [p for p in changed if CONTROL_DIRS & set(p.lower().split("/")) or p.lower().split("/")[-1] in CONTROL_FILES
+            or p.lower().startswith(".scratch/")]  # every feature's tickets: a queued one is built from them later
     return f"changes workflow control files: {', '.join(hits[:3])}" if hits else None
 
 
@@ -869,7 +873,7 @@ def slice_hold(state, ticket, entry):
 
 def proof_hold(state, ticket, entry):
     """A needs-you reason unless the ticket's proof fails without the change and passes with it, else None. The
-    factory runs both itself: the old code with only the ticket's tests added, then the commit that will merge.
+    factory runs both itself: the old code with the ticket's tests, then the commit that will merge.
     Both outputs are kept in proofs/<ticket>.txt for the reviewer and the person."""
     checkout, tip = state["integration_checkout"], entry["tip"]
     try: rules = factory_rules(checkout)
@@ -881,17 +885,21 @@ def proof_hold(state, ticket, entry):
     base, kept = entry["base"], []
     def run(commit, tests=()):
         with checkout_at(state, commit) as tree:
-            if tests and git("--literal-pathspecs", "checkout", tip, "--", *tests, cwd=tree) is None: raise ValueError("could not add the tests")
+            for change, files in tests:
+                if files and git("--literal-pathspecs", *change, "--", *files, cwd=tree) is None:
+                    raise ValueError("could not add the tests")
             code, output, *_ = queued_gate(state["state_dir"], tree, command, run_proof)
         kept.append(f"$ {command}\n# {commit}{' plus the tests of ' + tip if tests else ''}\n{output[-4000:]}\n# exit {code}\n")
         save_text(proof_file(state, ticket["id"]), "\n".join(kept))
         if code in (None, 126, 127): raise ValueError(f"proof {'timed out' if code is None else 'could not run'}")
         return code
     try:
-        names = changed_paths(checkout, "--diff-filter=d", base, tip, "--",
-                              *(f":(top,glob){g}" for g in rules.get("tests", TEST_GLOBS)))
-        if names is None: return "could not list the ticket's tests"
-        if run(base, names) == 0: return "proof already passes without the change"
+        globs = [f":(top,glob){g}" for g in rules.get("tests", TEST_GLOBS)]
+        written, deleted = (changed_paths(checkout, f"--diff-filter={kind}", base, tip, "--", *globs) for kind in "dD")
+        if written is None or deleted is None: return "could not list the ticket's tests"
+        # the same tests on both sides: a failing one that the ticket deletes proves nothing
+        tests = [(("checkout", tip), written), (("rm", "-q"), deleted)]
+        if run(base, tests) == 0: return "proof already passes without the change"
         return None if run(tip) == 0 else "proof fails with the change"
     except (OSError, ValueError, subprocess.TimeoutExpired) as error: return str(error)
 
@@ -943,17 +951,24 @@ def integration_checkout(state):
 
 def merge_ticket(state, entry):
     """Merge into the integration branch; return a needs-you reason, or None when merged. The merge commit is made
-    first, with the checked commit's own tree, and the branch is only fast-forwarded to it: whatever lands is what
-    was checked, or nothing."""
+    first, with the checked commit's own tree; then the checkout's files move to it, then the branch, by name and only
+    from the commit it was checked against: whatever lands is what was checked, on that branch, or nothing."""
     checkout, target, base, tip = integration_checkout(state), state["integration_branch"], entry["base"], entry["tip"]
     if git("rev-parse", f"refs/heads/{entry['branch']}", cwd=checkout) != tip: return MOVED
     if tip == base: return None  # a ticket that changed nothing
     made = git("commit-tree", f"{tip}^{{tree}}", "-p", base, "-p", tip, "-m", f"Merge branch '{entry['branch']}' into {target}",
                cwd=checkout)
     if made is None: return "could not make the merge commit"
-    try: merged = git("merge", "--ff-only", made, cwd=checkout, timeout=300)
+    files = lambda old, new: git("read-tree", "-m", "-u", old, new, cwd=checkout, timeout=300) is not None
+    try:
+        git("update-index", "-q", "--refresh", cwd=checkout, timeout=300)  # read-tree trusts the index's file times
+        ready = files(base, made)  # refuses to overwrite local changes
+        landed = ready and git("update-ref", "-m", f"factory: merge {entry['branch']}", f"refs/heads/{target}", made, base,
+                               cwd=checkout) is not None
+        # not landed, or someone switched the checkout meanwhile: these files are not its branch's
+        if ready and not (landed and git("branch", "--show-current", cwd=checkout) == target): files(made, base)
     except subprocess.TimeoutExpired: return "merge timed out"
-    if merged is not None: return None
+    if landed: return None
     if git("rev-parse", f"refs/heads/{target}", cwd=checkout) != base:
         return f"{target} moved during the gate"  # approve or requeue gates the new tip
     return "merge conflict"  # local changes in the integration checkout are in the way
@@ -1170,19 +1185,22 @@ def free_room(state, ledger):
     return min(state["concurrency"] - working, state["daily_ticket_cap"] - started_today(state, ledger))
 
 
+def unreadable_tickets(state, ledger):
+    """Tickets this mode would start or wait on, but whose "Blocked by" nobody can read."""
+    if state["mode"] not in ("running", "once"): return []
+    return [t for t in tickets(state["integration_checkout"], state["feature"]) if t["blocked_by"] is None
+            and (ledger[t["id"]]["state"] == "ready" if t["id"] in ledger else t["status"] == "ready-for-agent")]
+
+
 def hold_unreadable(state, ledger, out):
     """A ticket that would start but for a "Blocked by" nobody can read goes to the person: without an entry it would
     wait unseen while the feature is called done. Requeued with a readable line, it is a fresh ticket again."""
-    if state["mode"] not in ("running", "once"): return
-    for ticket in tickets(state["integration_checkout"], state["feature"]):
-        key = ticket["id"]
-        if ledger.get(key, {}).get("unreadable") and ledger[key]["state"] == "ready": del ledger[key]
-        if ticket["blocked_by"] is not None: continue
-        reason = f"{unreadable(ticket)}; fix the ticket file, then requeue"
-        if key in ledger and ledger[key]["state"] == "ready": move(ledger[key], "needs-you", reason)
-        elif key not in ledger and ticket["status"] == "ready-for-agent":
-            ledger[key] = {**new_entry(state, key, "needs-you", ""), "reason": reason, "unreadable": True}
-        else: continue
+    for key, entry in list(ledger.items()):
+        if entry.get("unreadable") and entry["state"] == "ready": del ledger[key]
+    for ticket in unreadable_tickets(state, ledger):
+        key, reason = ticket["id"], f"{unreadable(ticket)}; fix the ticket file, then requeue"
+        if key in ledger: move(ledger[key], "needs-you", reason)
+        else: ledger[key] = {**new_entry(state, key, "needs-you", ""), "reason": reason, "unreadable": True}
         out.append(f"{key} needs you: {reason}")
 
 
@@ -1570,7 +1588,8 @@ def precheck(args):
     state, ledger = load(state_dir(args.project))
     if any(e["state"] == "working" for e in ledger.values()): return 0  # supervise them in any mode
     work = (in_flight(ledger) or (free_room(state, ledger) > 0 and startable(state, ledger))
-            or climb_due(state, ledger) or review_due(state, ledger) or reviewed(state, ledger))
+            or climb_due(state, ledger) or review_due(state, ledger) or reviewed(state, ledger)
+            or unreadable_tickets(state, ledger))
     return 0 if state["mode"] != "paused" and work else 1
 
 

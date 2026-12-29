@@ -37,7 +37,7 @@
     "adapters/gemini.md": "5637fc45d4edf79e4e1fc05e5ec22d18b6c28b4683423aa0efc860555ac14b49",
     "core/REVIEW_CONTRACT.md": "298ba415ea78f5d8e9ce0ee3e4ce26b2f17cddc1e6f07b6d2d5384e22e2cec47",
     "core/WORKFLOW.md": "c5c40aa8dc0f4745ebe95691eed08dc65d9a710f99f2b03968604c8c4a26812a",
-    "factory.py": "a915c94c83efc91715f5d37b352c456b6220c5bcba7e3d3cedfc3c4576fd13a9",
+    "factory.py": "0282f2373672d6ef24cfc6150e9d20dffef432ccf841a6c20cf8b47f7d8ce562",
     "graphmap.py": "f6d30da123e11f00fd795e88f04779a1a055ab3f7c12f6488225902db720f8ba",
     "reviews.py": "a462e3fab30bed27ccd4a6ee518789829093dddff4d86116d568609c826a125b",
     "skills/autopilot/SKILL.md": "34a5603fe1cf52867e4bf25e6f1fbe98281ae4d63185579464eeef167cd422c4",
@@ -163,7 +163,7 @@
     "vendor/mattpocock/skills/productivity/writing-for-agents/SKILL-MECHANICS.md": "c768e6307c7c10728c401c213f2c4ba71c542127eeb7ad2956aabd15a0fa0059",
     "vendor/mattpocock/skills/productivity/writing-for-agents/SKILL.md": "54294712066a080f7da66df40921be7c33953074e642023c619b846030c26502",
     "vendor/mattpocock/skills/productivity/writing-for-agents/agents/openai.yaml": "eacb24b2a618cfb81dacb0416f4fdd75ddf3a8060f8ddb99aae1b1e301907e4b",
-    "workflow.py": "5e4540655de7e1b89508110f120f3e350e9c3bb11daee8b337e23aad02f338cb"
+    "workflow.py": "3aaebd7c80aa87741c0667351ffe36a179f2791d7f7ad653e5200e38d33acddc"
   },
   "name": "engineering-workflow",
   "release": "v0.11.0",
