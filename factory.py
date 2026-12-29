@@ -626,7 +626,7 @@ def card(state, ticket, entry, out):
 
 def file_report(entry, result, reason, slowed_by, tip=None):
     """`tip` is the commit the worker reported on: only that one is checked, until the person says otherwise."""
-    entry["slowed_by"], entry["reported"], entry["checking"] = slowed_by, result, tip
+    entry["slowed_by"], entry["reported"], entry["checking"] = slowed_by, result, tip and [tip]
     if result == "approved": move(entry, "approved")
     else: move(entry, "needs-you", reason or "blocked")
 
@@ -811,10 +811,30 @@ def climb_hold(state, entry):
             f"({'lower' if lower else 'higher'} is better)")
 
 
+def joined(cwd, head, base, message):
+    """The commit that has both: one of the two when it contains the other, else a merge commit; None when git cannot."""
+    contains = lambda one, other: git("merge-base", "--is-ancestor", other, one, cwd=cwd) is not None
+    if contains(head, base): return head
+    if contains(base, head): return base
+    try: tree = git("merge-tree", "--write-tree", head, base, cwd=cwd, timeout=300)
+    except subprocess.TimeoutExpired: return None
+    return git("commit-tree", tree, "-p", head, "-p", base, "-m", message, cwd=cwd) if tree else None
+
+
+def join_problem(worktree, target):
+    """Why the join failed: git tries it in the worktree, and takes it back."""
+    try: merged = git("merge", "--no-edit", target, cwd=worktree, timeout=300)
+    except subprocess.TimeoutExpired: merged = None
+    if merged is not None: return "this git is too old to join branches safely: the factory needs git 2.38 or newer"
+    conflict = git("diff", "--name-only", "--diff-filter=U", cwd=worktree)
+    git("merge", "--abort", cwd=worktree)
+    return "merge conflict" if conflict else f"could not merge {target} into the ticket branch"
+
+
 def gate_ticket(state, entry, persist):
     """Return a needs-you reason, or None when the ticket branch, brought up to the integration tip, is clean
     and passes its gate. The tree that is gated is then the tree that merges: tickets that each pass alone
-    cannot break the integration branch together. `checking` is the only commit it may start from: what the worker
+    cannot break the integration branch together. `checking` lists the commits it may start from: what the worker
     reported, or what a tick was checking when it died."""
     worktree, target = entry["worktree"], state["integration_branch"]
     if git("status", "--porcelain", cwd=worktree) != "":
@@ -822,21 +842,18 @@ def gate_ticket(state, entry, persist):
     if git("branch", "--show-current", cwd=worktree) != entry["branch"]:  # the gate would test a tree that never merges
         return f"worktree is not on {entry['branch']}"
     head = git("rev-parse", "HEAD", cwd=worktree)
-    if entry.get("checking") not in (None, head): return MOVED
-    entry["checking"] = head
-    entry["base"] = git("rev-parse", f"refs/heads/{target}", cwd=worktree)  # the merge lands on this commit or not at all
-    try: joined = git("merge", "--no-edit", "-m", f"Merge branch '{target}' into {entry['branch']}", entry["base"],
-                      cwd=worktree, timeout=300)
-    except subprocess.TimeoutExpired: joined = None
-    if joined is None:  # the conflict merge_ticket would hit, found before the gate is paid for
-        conflict = git("diff", "--name-only", "--diff-filter=U", cwd=worktree)
-        git("merge", "--abort", cwd=worktree)
-        return "merge conflict" if conflict else f"could not merge {target} into the ticket branch"
-    entry["tip"] = git("rev-parse", "HEAD", cwd=worktree)  # what is gated, proven, reviewed and merged from here on
-    # a worker that reset its branch right after the join would merge without the other tickets' work, so undo it
-    if git("merge-base", "--is-ancestor", entry["base"], entry["tip"], cwd=worktree) is None: return MOVED
-    entry["checking"] = entry["tip"]
-    persist()  # should this tick die, a commit made meanwhile is not mistaken for the one it was checking
+    if entry.get("checking") and head not in entry["checking"]: return MOVED
+    entry["base"] = base = git("rev-parse", f"refs/heads/{target}", cwd=worktree)  # the merge lands on this commit or not at all
+    # The factory makes the joined commit itself from those two; the worker's branch only moves forward to it. So a
+    # commit or a reset of the worker's is never taken for the join.
+    entry["tip"] = tip = joined(worktree, head, base, f"Merge branch '{target}' into {entry['branch']}")
+    if tip is None: return join_problem(worktree, target)
+    entry["checking"] = [head, tip]
+    persist()  # should this tick die, the next one starts from these commits only
+    try: git("merge", "--ff-only", tip, cwd=worktree, timeout=300)
+    except subprocess.TimeoutExpired: pass
+    now_at = git("rev-parse", "HEAD", cwd=worktree)
+    if now_at != tip: return f"could not merge {target} into the ticket branch" if now_at == head else MOVED
     # the integration branch's script: the worker can rewrite the ticket branch's copy
     passed, output, waited, ran = queued_gate(state["state_dir"], entry["worktree"],
                                               Path(state["integration_checkout"]) / GATES)
@@ -983,21 +1000,18 @@ def merge_ticket(state, entry, persist):
     made = git("commit-tree", f"{tip}^{{tree}}", "-p", base, "-p", tip, "-m", f"Merge branch '{entry['branch']}' into {target}",
                cwd=checkout)
     if made is None: return "could not make the merge commit"
-    entry["landing"] = made
-    persist()  # how the next tick knows this merge, should this one die in it
     files = lambda old, new: git("read-tree", "-m", "-u", old, new, cwd=checkout, timeout=300) is not None
     try:
-        # all of it staged already: by a tick that died here, or by the person. Nothing to move, and nothing to move back.
-        merge, unlike = changed_paths(checkout, base, tip), changed_paths(checkout, "--cached", tip)
-        staged = merge is not None and unlike is not None and not set(merge) & set(unlike)
-        if not staged and (paths := in_the_way(checkout, base, made)):  # moving the files back would lose them
+        if paths := in_the_way(checkout, base, made):  # moving the files back would lose them
             return f"local changes in the integration checkout are in the way: {', '.join(paths[:3])}"
+        entry["landing"] = made
+        persist()  # how the next tick knows this merge, should this one die in it
         git("update-index", "-q", "--refresh", cwd=checkout, timeout=300)  # read-tree trusts the index's file times
-        ready = staged or files(base, made)
+        ready = files(base, made)
         landed = ready and git("update-ref", "-m", f"factory: merge {entry['branch']}", f"refs/heads/{target}", made, base,
                                cwd=checkout) is not None
         # not landed, or someone switched the checkout meanwhile: these files are not its branch's
-        if ready and not staged and not (landed and git("branch", "--show-current", cwd=checkout) == target): files(made, base)
+        if ready and not (landed and git("branch", "--show-current", cwd=checkout) == target): files(made, base)
     except subprocess.TimeoutExpired: return "merge timed out"
     if landed: return None
     return f"{target} moved during the gate" if ready else "merge conflict"
@@ -1020,6 +1034,16 @@ def landed(state, entry):
         f"refs/heads/{state['integration_branch']}", cwd=state["integration_checkout"]) is not None
 
 
+def undo_landing(state, entry):
+    """Forget a merge that died before its branch moved, and take back the files it had staged: the merge started only
+    because nobody had changes there. Left alone when the branch or the checkout has moved on, or the files differ."""
+    checkout, target, base, made = state["integration_checkout"], state["integration_branch"], entry["base"], entry.pop("landing")
+    merge, unlike = changed_paths(checkout, base, made), changed_paths(checkout, "--cached", made)
+    if (merge and unlike is not None and not set(merge) & set(unlike) and git("branch", "--show-current", cwd=checkout) == target
+            and git("rev-parse", f"refs/heads/{target}", cwd=checkout) == base):
+        git("read-tree", "-m", "-u", made, base, cwd=checkout, timeout=300)
+
+
 def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
     """Gate, review, then merge; a failure or a reason from `hold()` leaves the ticket in needs-you, except that
     the first review with findings sends it back to its worker once. `accepted` is a refused commit whose findings
@@ -1029,6 +1053,7 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
     reason, fixable = None if valid(state, ticket, entry) else "ledger entry failed validation", False
     persist = lambda: save(Path(state["state_dir"]) / "ledger.json", ledger)
     if not reason and not review and not landed(state, entry):
+        if entry.get("landing"): undo_landing(state, entry)
         reason = (None if Path(entry["worktree"]).is_dir() else "worktree missing") or gate_ticket(state, entry, persist) or (hold and hold())
         if not reason and accepted != entry["tip"]: reason, fixable = review_ticket(state, ticket, entry)
         reason = reason or merge_ticket(state, entry, persist)
@@ -1065,11 +1090,12 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
 def merge_approved(state, ledger, out):
     for ticket, entry in ledger.items():
         if entry["state"] != "approved" and not entry.get("landing"): continue
-        if entry["state"] != "approved" and not landed(state, entry):  # the person's approval died before it landed
-            del entry["landing"]
-            out.append(f"{ticket}: the last merge was interrupted; approve it again")
-            continue
-        try: merge_one(state, ledger, ticket, entry, out)
+        try:
+            if entry["state"] == "approved" or landed(state, entry): merge_one(state, ledger, ticket, entry, out)
+            else:  # the person's approval died before it landed
+                undo_landing(state, entry)
+                entry.pop("checking", None)
+                out.append(f"{ticket}: the last merge was interrupted; approve it again")
         except (OSError, subprocess.SubprocessError) as error:  # one ticket never stops the tick for the others
             out.append(f"{ticket}: {error}")
             if entry["state"] == "approved":
