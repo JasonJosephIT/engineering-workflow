@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -29,6 +30,7 @@ PROTECTED = ("main", "master")
 BYPASS_REASON = ("Orca launched in bypass mode; remove it from Orca's Claude arguments "
                  "or reinstall with --allow-bypass")
 BYPASS_WORDS = ("dangerously-skip-permissions", "bypass permissions", "bypasspermissions")
+MOVED = "the ticket branch moved while it was being checked"  # a worker that kept going after its report
 LEFTOVER = "claim branch exists without a ledger entry"
 REQUEUABLE = ("needs-you", "capped", "interrupted")
 CARDS = {"working": "in-progress", **dict.fromkeys(REQUEUABLE, "in-review"), "merged": "completed"}
@@ -770,11 +772,11 @@ def climb_hold(state, entry):
     checkout, shown = state["integration_checkout"], lambda score: "no number" if score is None else f"{score:g}"
     try: command, lower, harness = current_climb(state)
     except ValueError as error: return str(error)
-    base = git("merge-base", state["integration_branch"], entry["branch"], cwd=checkout)
-    changed = git("diff", "--name-only", "--no-renames", base, entry["branch"], "--", *harness, cwd=checkout) if base and harness else ""
-    if not base or changed is None: return "could not compare the climb with the integration branch"
+    base, tip = entry["base"], entry["tip"]
+    changed = git("diff", "--name-only", "--no-renames", base, tip, "--", *harness, cwd=checkout) if harness else ""
+    if changed is None: return "could not compare the climb with the integration branch"
     if changed: return f"climb changed its harness: {', '.join(changed.splitlines()[:3])}"
-    entry["baseline"], entry["final"] = before, after = measure(state, command, base), measure(state, command, entry["branch"])
+    entry["baseline"], entry["final"] = before, after = measure(state, command, base), measure(state, command, tip)
     if None not in (before, after) and (after < before if lower else after > before): return None
     return (f"climb did not improve its metric: {shown(before)} -> {shown(after)} "
             f"({'lower' if lower else 'higher'} is better)")
@@ -789,7 +791,9 @@ def gate_ticket(state, entry):
         return "uncommitted changes in the worktree"
     if git("branch", "--show-current", cwd=worktree) != entry["branch"]:  # the gate would test a tree that never merges
         return f"worktree is not on {entry['branch']}"
-    try: joined = git("merge", "--no-edit", target, cwd=worktree, timeout=300)
+    entry["base"] = git("rev-parse", f"refs/heads/{target}", cwd=worktree)  # the merge lands on this commit or not at all
+    try: joined = git("merge", "--no-edit", "-m", f"Merge branch '{target}' into {entry['branch']}", entry["base"],
+                      cwd=worktree, timeout=300)
     except subprocess.TimeoutExpired: joined = None
     if joined is None:  # the conflict merge_ticket would hit, found before the gate is paid for
         conflict = git("diff", "--name-only", "--diff-filter=U", cwd=worktree)
@@ -800,13 +804,17 @@ def gate_ticket(state, entry):
     passed, output, waited, ran = queued_gate(state["state_dir"], entry["worktree"],
                                               Path(state["integration_checkout"]) / GATES)
     record_gate(entry, waited, ran)
-    if passed: return None
+    if passed:  # the gate ran in the worker's own tree: it vouches for the commit only if the tree still is that commit
+        if git("rev-parse", "HEAD", cwd=worktree) != entry["tip"]: return MOVED
+        changed = git("status", "--porcelain", cwd=worktree)
+        if changed is None: return "could not check the worktree after its gate"
+        return f"files changed while the gate ran: {', '.join(row[2:].strip() for row in changed.splitlines()[:3])}" if changed else None
     return "gate timed out on the ticket branch" if "GATES: FAIL timeout" in output else "gates failed on the ticket branch"
 
 
 def control_files(state, entry):
     """A needs-you reason when the ticket changes files that steer the factory or later agents, else None."""
-    changed = git("diff", "--name-only", f"{state['integration_branch']}...{entry['branch']}",
+    changed = git("diff", "--name-only", f"{entry['base']}...{entry['tip']}",
                   cwd=state["integration_checkout"])
     if changed is None: return "could not list the ticket's changes"
     hits = [p for p in changed.splitlines() if CONTROL_DIRS & set(Path(p).parts) or Path(p).name in CONTROL_FILES
@@ -817,7 +825,7 @@ def control_files(state, entry):
 def slice_hold(state, ticket, entry):
     """A needs-you reason when the ticket changes files its area does not own, or more lines than a person can
     review, else None. Approving it is the exception: asking first, instead of editing next door."""
-    checkout, span = state["integration_checkout"], f"{state['integration_branch']}...{entry['branch']}"
+    checkout, span = state["integration_checkout"], f"{entry['base']}...{entry['tip']}"
     but = lambda globs: [":(top)", *(f":(top,exclude,glob){g}" for g in globs)]
     try: rules = factory_rules(checkout)
     except ValueError as error: return str(error)
@@ -846,7 +854,7 @@ def proof_hold(state, ticket, entry):
     command = proof_command(ticket)
     if command is None: return "ticket names no proof command"
     if not command: return None
-    base, kept = git("merge-base", state["integration_branch"], tip, cwd=checkout), []
+    base, kept = entry["base"], []
     def run(commit, tests=()):
         with checkout_at(state, commit) as tree:
             if tests and git("checkout", tip, "--", *tests, cwd=tree) is None: raise ValueError("could not add the tests")
@@ -873,26 +881,30 @@ def ticket_named(state, name):
 def review_ticket(state, name, entry):
     """(needs-you reason or None, whether it is findings a worker can fix). The factory starts the reviewer itself,
     from the integration branch's review.sh, in a throwaway checkout of the exact commit about to merge: it wrote
-    none of the code, and a fix always comes back here as a new commit. The last line must be REVIEW: PASS <commit>
-    (or FAIL); a commit cannot hold its own hash, so nothing written in the change can answer for the reviewer.
+    none of the code, and a fix always comes back here as a new commit. The last line must be REVIEW: PASS <code>
+    (or FAIL). The code is made now, after the ticket's commands ran, so neither the change nor its proof can print it.
+    The answer is kept in reviews/ with the factory's own last line, so a refusal also outlives a crash.
     ponytail: runs under the tick lock like the gate; review outside it if waiting reviews ever cap the merge rate."""
     checkout, tip, found = state["integration_checkout"], entry["tip"], ticket_named(state, name)
     script = Path(checkout) / REVIEW_SCRIPT
     if not script.is_file(): return None, False
+    kept, refusal = Path(state["state_dir"]) / "reviews" / f"{name}-{tip}.md", f"factory: refused {tip}"
     if tip == entry.get("refused"):  # asking again until a reviewer says yes is not a fix
         return f"nothing changed since the review refused it: {entry.get('findings')}", False
-    kept = Path(state["state_dir"]) / "reviews" / f"{name}-{tip[:12]}.md"
-    try:
-        if not found: raise ValueError("no ticket file")
-        base = git("merge-base", state["integration_branch"], tip, cwd=checkout)
-        with checkout_at(state, tip) as tree:
-            stdout, stderr, code = run_bash([str(script), str(found["path"]), base, tip, str(proof_file(state, name))],
-                                            tree, state["max_minutes"])
-    except (OSError, ValueError, subprocess.TimeoutExpired) as error: return f"review could not run: {error}", False
-    save_text(kept, stdout + stderr)
-    last = (stdout.strip().splitlines() or [""])[-1].strip()
-    if code == 0 and last == f"REVIEW: PASS {tip}": return None, False
-    if last != f"REVIEW: FAIL {tip}": return f"review gave no verdict: {kept}", False
+    if not (kept.is_file() and kept.read_text(encoding="utf-8").rstrip().endswith(refusal)):
+        code = secrets.token_hex(8)
+        try:
+            if not found: raise ValueError("no ticket file")
+            with checkout_at(state, tip) as tree:
+                stdout, stderr, status = run_bash([str(script), str(found["path"]), entry["base"], tip,
+                                                   str(proof_file(state, name)), code], tree, state["max_minutes"])
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error: return f"review could not run: {error}", False
+        last = (stdout.strip().splitlines() or [""])[-1].strip()
+        verdict = {f"REVIEW: PASS {code}": "passed", f"REVIEW: FAIL {code}": "refused"}.get(last, "no verdict on")
+        if verdict == "passed" and status != 0: verdict = "no verdict on"
+        save_text(kept, f"{stdout}{stderr}\nfactory: {verdict} {tip}\n")
+        if verdict == "passed": return None, False
+        if verdict != "refused": return f"review gave no verdict: {kept}", False
     entry.update(refused=tip, findings=str(kept))
     return f"review found problems: {kept}", True
 
@@ -906,22 +918,21 @@ def integration_checkout(state):
 
 
 def merge_ticket(state, entry):
-    """Merge into the integration branch; return a needs-you reason, or None when merged."""
-    checkout = integration_checkout(state)
-    if git("merge-base", "--is-ancestor", state["integration_branch"], entry["branch"], cwd=checkout) is None:
-        return f"{state['integration_branch']} moved during the gate"  # approve or requeue gates the new tip
-    if git("rev-parse", f"refs/heads/{entry['branch']}", cwd=checkout) != entry["tip"]:
-        return "the ticket branch moved while it was being checked"  # a worker that kept going after its report
-    try:
-        merged = git("merge", "--no-ff", "-m", f"Merge branch '{entry['branch']}' into {state['integration_branch']}",
-                     entry["tip"], cwd=checkout, timeout=300)
-    except subprocess.TimeoutExpired:
-        git("merge", "--abort", cwd=checkout)
-        return "merge timed out"
-    if merged is None:
-        git("merge", "--abort", cwd=checkout)
-        return "merge conflict"
-    return None
+    """Merge into the integration branch; return a needs-you reason, or None when merged. The merge commit is made
+    first, with the checked commit's own tree, and the branch is only fast-forwarded to it: whatever lands is what
+    was checked, or nothing."""
+    checkout, target, base, tip = integration_checkout(state), state["integration_branch"], entry["base"], entry["tip"]
+    if git("rev-parse", f"refs/heads/{entry['branch']}", cwd=checkout) != tip: return MOVED
+    if tip == base: return None  # a ticket that changed nothing
+    made = git("commit-tree", f"{tip}^{{tree}}", "-p", base, "-p", tip, "-m", f"Merge branch '{entry['branch']}' into {target}",
+               cwd=checkout)
+    if made is None: return "could not make the merge commit"
+    try: merged = git("merge", "--ff-only", made, cwd=checkout, timeout=300)
+    except subprocess.TimeoutExpired: return "merge timed out"
+    if merged is not None: return None
+    if git("rev-parse", f"refs/heads/{target}", cwd=checkout) != base:
+        return f"{target} moved during the gate"  # approve or requeue gates the new tip
+    return "merge conflict"  # local changes in the integration checkout are in the way
 
 
 def valid(state, ticket, entry):
@@ -938,13 +949,13 @@ def valid(state, ticket, entry):
 def land(state, ticket, entry, out, hold=None, accepted=None):
     """Gate, review, then merge; a failure or a reason from `hold()` leaves the ticket in needs-you, except that
     the first review with findings sends it back to its worker once. `accepted` is a refused commit whose findings
-    the person accepts: it merges without another review while the branch is still at it. Returns True when merged."""
+    the person accepts: it merges without another review only as that very commit, so not once newer work had to be
+    joined into it. Returns True when merged."""
     review = ticket == REVIEW  # nothing to gate or merge: its findings are a file in the state dir
     reason, fixable = None if valid(state, ticket, entry) else "ledger entry failed validation", False
     if not reason and not review:
-        accepted = accepted and accepted == git("rev-parse", f"refs/heads/{entry['branch']}", cwd=state["integration_checkout"])
         reason = gate_ticket(state, entry) or (hold and hold())
-        if not reason and not accepted: reason, fixable = review_ticket(state, ticket, entry)
+        if not reason and accepted != entry["tip"]: reason, fixable = review_ticket(state, ticket, entry)
         reason = reason or merge_ticket(state, entry)
     if fixable and not entry.get("review_rounds"):
         entry["review_rounds"] = 1
@@ -959,7 +970,10 @@ def land(state, ticket, entry, out, hold=None, accepted=None):
     card(state, ticket, entry, out)  # before the worktree, and with it the Orca card, goes away
     if state.get("runner") == "ao" and not stop(entry):
         out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
-    try: git("worktree", "remove", "--force", entry["worktree"], cwd=state["integration_checkout"], timeout=300)
+    try:  # without --force: work a worker left after its report is kept, not deleted
+        if (git("worktree", "remove", *(["--force"] if review else []), entry["worktree"], cwd=state["integration_checkout"],
+                timeout=300) is None and Path(entry["worktree"]).exists()):
+            out.append(f"worktree for {ticket} kept, it has changes that did not merge: {entry['worktree']}")
     except subprocess.TimeoutExpired: out.append(f"worktree for {ticket} not removed: git timed out")
     if state.get("runner") == "ao" or review:  # merged work lives on the integration branch; drop the local claim branch
         git("branch", "-D" if review else "-d", entry["branch"], cwd=state["integration_checkout"])

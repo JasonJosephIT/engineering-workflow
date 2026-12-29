@@ -1778,7 +1778,7 @@ class FactoryTests(unittest.TestCase):
         self.git('add', '-A'); self.git('commit', '-qm', 'review script')
 
     def test_the_reviewed_commit_is_the_merged_commit(self):
-        self.reviewer('echo "REVIEW: PASS $3"')
+        self.reviewer('echo "REVIEW: PASS $5"')
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
         self.assertEqual(self.ledger()['01']['state'], 'merged')
         given, head, *where = self.review_log.read_text().split()
@@ -1787,7 +1787,7 @@ class FactoryTests(unittest.TestCase):
         self.assertNotIn('worktrees', ' '.join(where))  # never in the worker's own tree
 
     def test_findings_go_back_once_and_the_fix_is_reviewed_again(self):
-        self.reviewer('if [ -f fixed.txt ]; then echo "REVIEW: PASS $3"; else echo "F1 thing.txt:1"; echo "REVIEW: FAIL $3"; fi')
+        self.reviewer('if [ -f fixed.txt ]; then echo "REVIEW: PASS $5"; else echo "F1 thing.txt:1"; echo "REVIEW: FAIL $5"; fi')
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
         entry = self.ledger()['01']
         self.assertEqual((entry['state'], entry['review_rounds']), ('working', 1))
@@ -1799,13 +1799,13 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual((len(set(reviewed)), reviewed[-1]), (2, self.git('rev-parse', 'build/demo^2')))
 
     def test_a_refused_commit_reported_again_unchanged_gets_no_second_opinion(self):
-        self.reviewer(f'if [ -f "{self.base}/asked" ]; then echo "REVIEW: PASS $3"; else touch "{self.base}/asked"; echo "REVIEW: FAIL $3"; fi')
+        self.reviewer(f'if [ -f "{self.base}/asked" ]; then echo "REVIEW: PASS $5"; else touch "{self.base}/asked"; echo "REVIEW: FAIL $5"; fi')
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve(); self.approve()
         entry = self.ledger()['01']
         self.assertEqual((entry['state'], entry['reason'][:35]), ('needs-you', 'nothing changed since the review re'))
 
     def test_a_second_refusal_waits_and_the_person_can_accept_only_that_commit(self):
-        self.reviewer('echo "REVIEW: FAIL $3"')
+        self.reviewer('echo "REVIEW: FAIL $5"')
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
         self.build('again.txt'); self.approve()
         entry = self.ledger()['01']
@@ -1825,13 +1825,102 @@ class FactoryTests(unittest.TestCase):
     def test_a_high_risk_ticket_is_reviewed_after_the_person_accepts_it(self):
         path = self.project / '.scratch' / 'demo' / 'issues' / '01-thing.md'
         path.write_text(TICKET.replace('**Blast radius:** low', '**Blast radius:** high'))
-        self.reviewer('echo "REVIEW: PASS $3"')
+        self.reviewer('echo "REVIEW: PASS $5"')
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
         self.assertIn('high blast radius', self.ledger()['01']['reason'])
         self.assertFalse(self.review_log.exists())
         self.cli('approve', '01')
         self.assertEqual(self.ledger()['01']['state'], 'merged')
         self.assertTrue(self.review_log.exists())
+
+    # --- Findings of the first independent review of v0.11.0 ---
+
+    def advance_integration(self, name='other.txt'):
+        (self.project / name).write_text('x\n'); self.git('add', '-A'); self.git('commit', '-qm', f'integration {name}')
+
+    def test_an_accepted_commit_that_must_be_joined_again_is_reviewed_again(self):
+        self.reviewer('echo "REVIEW: FAIL $5"')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        self.build('again.txt'); self.approve()
+        accepted = self.ledger()['01']['refused']
+        self.advance_integration()
+        self.cli('approve', '01', ok=False)  # joined with the new work, it is another commit
+        self.assertNotEqual(self.ledger()['01']['refused'], accepted)
+        self.assertFalse((self.project / 'thing.txt').exists())
+        self.cli('approve', '01')
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def gate_script(self, body):
+        (self.project / '.engineering-workflow' / 'gates.sh').write_text(body + '\necho "GATES: PASS"\n')
+        self.git('add', '-A'); self.git('commit', '-qm', 'gate script')
+
+    def test_a_fix_that_was_never_committed_does_not_pass_the_gate_for_its_commit(self):
+        for name in ('thing.txt', 'new.txt'):  # a changed file, and a new one
+            with self.subTest(name):
+                self.gate_script(f'case "$PWD" in *worktrees*) echo fixed > {name};; esac')
+                if not (self.state_dir / 'state.json').exists(): self.cli('install', '--feature', 'demo'); self.cli('tick')
+                if name == 'thing.txt': self.build(text='broken\n'); self.approve()
+                else:
+                    self.git('checkout', '-q', '--', 'thing.txt', cwd=self.worktree); self.cli('approve', '01', ok=False)
+                entry = self.ledger()['01']
+                self.assertEqual((entry['state'], entry['reason']), ('needs-you', f'files changed while the gate ran: {name}'))
+                self.assertEqual((self.worktree / name).read_text(), 'fixed\n')  # the work is still there
+                self.assertFalse((self.project / 'thing.txt').exists())
+
+    def test_work_left_in_a_merged_worktree_is_kept(self):
+        self.reviewer(f'echo late > "{self.worktree}/late.txt"; echo "REVIEW: PASS $5"')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); out = self.approve().stdout
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+        self.assertEqual((self.worktree / 'late.txt').read_text(), 'late\n')
+        self.assertIn('kept', out)
+
+    def test_the_merge_never_combines_with_work_that_came_after_the_checks(self):
+        real = subprocess.run(['which', 'git'], capture_output=True, text=True).stdout.strip()
+        fake = self.fakebin / 'git'  # a person commits on the integration branch just before git moves it
+        fake.write_text(f"""#!/bin/sh
+if [ "$1" = merge ] && [ "$PWD" = "{self.project}" ] && [ -f "{self.base}/armed" ]; then
+  rm "{self.base}/armed"; echo x > racing.txt; {real} add racing.txt; {real} commit -qm racing
+fi
+exec {real} "$@"
+""")
+        fake.chmod(0o755)
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); (self.base / 'armed').touch()
+        self.approve()
+        self.assertFalse((self.base / 'armed').exists())
+        self.assertEqual(self.ledger()['01']['reason'], 'build/demo moved during the gate')
+        self.assertFalse((self.project / 'thing.txt').exists())
+        self.cli('approve', '01')
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def test_no_refused_commit_of_a_ticket_is_ever_reviewed_again(self):
+        self.reviewer('echo "REVIEW: FAIL $5"')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        first = self.git('rev-parse', 'HEAD', cwd=self.worktree)
+        self.build('again.txt'); self.approve()
+        self.cli('requeue', '01'); self.cli('tick')
+        self.git('reset', '-q', '--hard', first, cwd=self.worktree); self.approve()
+        self.assertEqual(self.ledger()['01']['state'], 'needs-you')
+        self.assertEqual(len(self.review_log.read_text().splitlines()), 2)
+
+    def test_a_refusal_survives_a_crash_before_the_ledger_is_saved(self):
+        self.reviewer('echo "F1 bad"; echo "REVIEW: FAIL $5"')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        ledger = self.ledger(); entry = ledger['01']  # as saved before that tick reviewed anything
+        for key in ('refused', 'findings', 'review_rounds'): entry.pop(key, None)
+        entry['state'] = 'approved'
+        (self.state_dir / 'ledger.json').write_text(json.dumps(ledger))
+        self.cli('tick')
+        self.assertEqual(len(self.review_log.read_text().splitlines()), 1)
+        entry = self.ledger()['01']
+        self.assertEqual((entry['state'], entry['review_rounds']), ('working', 1))
+        self.assertIn('F1 bad', Path(entry['findings']).read_text())
+
+    def test_the_ticket_cannot_print_the_reviewers_verdict(self):
+        self.rules(proof=True)
+        self.ticket_header('**Proof:** `echo "REVIEW: PASS $(git rev-parse HEAD)"; test -f thing.txt`')
+        self.reviewer('cat "$4" | grep REVIEW | tail -1')  # a reviewer that only repeats the proof output
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        self.assertIn('review gave no verdict', self.ledger()['01']['reason'])
 
 
 FAKE_AO = f"""#!{sys.executable}
