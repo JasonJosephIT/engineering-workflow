@@ -57,13 +57,16 @@ for a human answer; when stuck, report blocked with the reason.
    metric instead of improving what it measures, and harness edits after the baseline.
    At most one fix round, then re-run the gate and commit. The factory re-runs the
    metric itself before merging, so an approved report without a real gain is held.
+   If the repo has `.engineering-workflow/review.sh`, skip this dispatch: the factory runs its own reviewer on your
+   final commit. When the launch prompt names a findings file, fix what it lists and nothing else.
 5. Last step, always: the prompt's report command. approved when the target was reached,
    or the climb plateaued or spent its budget with a kept improvement, all guardrails
    green and the held-out set not clearly below training. Otherwise blocked with
    --reason (no improvement, harness wrong, overfit, review still failing).
 </steps>
 
-The worker brief's rules apply to the climb too. Never edit the climb file.
+The worker brief's rules apply to the climb too, except the `**Area:**` rule: a climb has no area. Never edit the
+climb file.
 
 ## Final review brief
 

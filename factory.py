@@ -452,6 +452,18 @@ def radius_of(fields):
     return radius if radius in ("low", "medium") else "high"
 
 
+def blockers(path, fields):
+    """The ticket ids in "Blocked by": NN or NN-slug, split by commas, with remarks in parentheses. None when the
+    line says anything else: a blocker that is dropped starts its ticket too early."""
+    text, lines = fields.get("Blocked by"), re.findall(r"(?im)^\W*blocked by\W*?(?::|$)", path.read_text(encoding="utf-8"))
+    if text is None: return None if lines else []  # a heading, a list under the line or another spelling
+    if len(lines) > 1: return None  # only the first line would count
+    if re.fullmatch(r"none\b\s*([(.;:\u2013\u2014-].*)?", text, re.I): return None if re.search(r"\bT?\d{2,4}\b", text) else []
+    entries = [re.fullmatch(r"\s*T?(\d{2,4})(-(?!T?\d+(-|$))[\w.-]+)?\s*", entry)
+               for entry in re.sub(r"\([^()]*\)", " ", text).strip().removesuffix(".").split(",")]
+    return [entry[1] for entry in entries] if all(entries) else None
+
+
 def tickets(checkout, feature):
     """Every ticket file, in number order: NN-slug.md, or NNN-slug.md for a plan of 100 or more."""
     found = []
@@ -461,9 +473,12 @@ def tickets(checkout, feature):
         fields = header_fields(path)
         found.append({"id": number[1], "path": path, "status": fields.get("Status", ""),
                       "radius": radius_of(fields), "area": fields.get("Area"),
-                      "proof": fields.get("Proof", ""), "blocked_text": fields.get("Blocked by", ""),
-                      "blocked_by": re.findall(r"(?:^|,)\s*T?(\d{2,4})\b", fields.get("Blocked by", ""))})
+                      "proof": fields.get("Proof", ""), "blocked_by": blockers(path, fields),
+                      "blocked_text": fields.get("Blocked by", "nothing on its line")})
     return sorted(found, key=lambda t: (int(t["id"]), t["path"].name))
+
+
+def unreadable(ticket): return f"cannot read Blocked by: {ticket['blocked_text']} (wants one line: none, or numbers split by commas)"
 
 
 def check_plan(checkout, feature):
@@ -473,12 +488,12 @@ def check_plan(checkout, feature):
     for path in sorted((Path(checkout) / ".scratch" / feature / "issues").glob("*.md")):
         if path not in [t["path"] for t in found] and "Status" in header_fields(path):  # a README is fine
             problems.append(f"{path.name}: not named NN-slug.md, so never built")
-    problems += [f"{i}: more than one ticket has this number" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    numbers = [int(i) for i in ids]  # 01 and 001 are one number
+    problems += [f"{i}: more than one ticket has this number" for i in sorted(set(ids)) if numbers.count(int(i)) > 1]
     for ticket in found:
         if not ticket["status"]: problems.append(f"{ticket['id']}: no **Status:** line")
-        if ticket["blocked_text"] and not ticket["blocked_by"] and not ticket["blocked_text"].lower().startswith("none"):
-            problems.append(f"{ticket['id']}: cannot read Blocked by: {ticket['blocked_text']}")
-        problems += [f"{ticket['id']}: blocked by {b}, which does not exist" for b in ticket["blocked_by"] if b not in ids]
+        if ticket["blocked_by"] is None: problems.append(f"{ticket['id']}: {unreadable(ticket)}")
+        problems += [f"{ticket['id']}: blocked by {b}, which does not exist" for b in ticket["blocked_by"] or [] if b not in ids]
     try: rules = factory_rules(checkout)
     except ValueError as error: rules, problems = {}, [*problems, str(error)]
     areas = rules.get("areas")
@@ -486,7 +501,7 @@ def check_plan(checkout, feature):
                                         for t in found if proof_command(t) is None]
     if areas: problems += [f"{t['id']}: **Area:** is {t['area']}, not one of {', '.join(sorted(areas))}"
                            for t in found if t["area"] not in areas]
-    graph, waves = graphlib.TopologicalSorter({t["id"]: [b for b in t["blocked_by"] if b in ids] for t in found}), []
+    graph, waves = graphlib.TopologicalSorter({t["id"]: [b for b in t["blocked_by"] or [] if b in ids] for t in found}), []
     try: graph.prepare()
     except graphlib.CycleError as error: return [], [*problems, f"tickets block each other: {' -> '.join(error.args[1])}"]
     while graph.is_active():
@@ -497,7 +512,7 @@ def check_plan(checkout, feature):
 
 def proof_command(ticket):
     """The command in **Proof:** `command`, "" for "none (reason)", or None when the ticket has neither."""
-    command = re.match(r"`([^`]+)`|none\s*\(.+\)", ticket["proof"])
+    command = re.fullmatch(r"`([^`]+)`\s*(?:\([^`]*\))?|none\s*\(.+\)", ticket["proof"], re.I)
     return (command[1] or "") if command else None
 
 
@@ -508,7 +523,7 @@ def factory_rules(checkout):
     path = Path(checkout) / RULES
     if not path.is_file(): return {}
     globs = lambda v: isinstance(v, list) and bool(v) and all(isinstance(g, str) and g and g[0] not in "/:!" for g in v)
-    checks = {"areas": lambda v: isinstance(v, dict) and all(map(globs, v.values())),
+    checks = {"areas": lambda v: isinstance(v, dict) and bool(v) and all(map(globs, v.values())),
               "max_lines": lambda v: type(v) is int and v > 0, "tests": globs, "proof": lambda v: type(v) is bool}
     try: rules = read_json(path)
     except ValueError: rules = None
@@ -565,10 +580,10 @@ def ready_tickets(state, ledger):
     def merged(blocker):  # a blocker outside the ledger is a manual ticket: resolved/done counts
         return ledger[blocker]["state"] == "merged" if blocker in ledger else status.get(blocker) in ("resolved", "done")
 
-    def fresh(ticket):
-        return ticket["status"] == "ready-for-agent" and all(merged(b) for b in ticket["blocked_by"])
+    def wanted(ticket):
+        return ledger[ticket["id"]]["state"] == "ready" if ticket["id"] in ledger else ticket["status"] == "ready-for-agent"
 
-    return [t for t in found if (ledger[t["id"]]["state"] == "ready" if t["id"] in ledger else fresh(t))]
+    return [t for t in found if wanted(t) and t["blocked_by"] is not None and all(map(merged, t["blocked_by"]))]
 
 
 def move(entry, new_state, reason=None):
@@ -723,7 +738,8 @@ def checkout_at(state, commit):
     git cannot make it."""
     checkout, tree = state["integration_checkout"], Path(state["state_dir"]) / "measure"
     git("worktree", "remove", "--force", str(tree), cwd=checkout, timeout=300)  # left by a tick that died
-    if git("worktree", "add", "--detach", str(tree), commit, cwd=checkout, timeout=300) is None:
+    shutil.rmtree(tree, ignore_errors=True)  # git leaves a folder it has no record of; add --force clears a stale record
+    if git("worktree", "add", "--force", "--detach", str(tree), commit, cwd=checkout, timeout=300) is None:
         raise ValueError(f"could not check out {commit[:12]}")
     try: yield tree
     finally: git("worktree", "remove", "--force", str(tree), cwd=checkout, timeout=300)
@@ -766,6 +782,12 @@ def climb_baseline(state, entry):
     return None
 
 
+def changed_paths(checkout, *args):
+    """The paths a git diff names, exactly as they are (no quoting) and with both ends of a move; None when git fails."""
+    listed = git("diff", "--name-status", "-z", "--no-renames", *args, cwd=checkout)
+    return None if listed is None else listed.split("\0")[1::2]
+
+
 def climb_hold(state, entry):
     """A needs-you reason when the climb touched its harness, or the factory's own runs of the metric (where
     the climb branched off, then at its tip) show no gain; never the worker's word or the ledger's."""
@@ -773,9 +795,9 @@ def climb_hold(state, entry):
     try: command, lower, harness = current_climb(state)
     except ValueError as error: return str(error)
     base, tip = entry["base"], entry["tip"]
-    changed = git("diff", "--name-only", "--no-renames", base, tip, "--", *harness, cwd=checkout) if harness else ""
+    changed = changed_paths(checkout, base, tip, "--", *harness) if harness else []
     if changed is None: return "could not compare the climb with the integration branch"
-    if changed: return f"climb changed its harness: {', '.join(changed.splitlines()[:3])}"
+    if changed: return f"climb changed its harness: {', '.join(changed[:3])}"
     entry["baseline"], entry["final"] = before, after = measure(state, command, base), measure(state, command, tip)
     if None not in (before, after) and (after < before if lower else after > before): return None
     return (f"climb did not improve its metric: {shown(before)} -> {shown(after)} "
@@ -814,10 +836,9 @@ def gate_ticket(state, entry):
 
 def control_files(state, entry):
     """A needs-you reason when the ticket changes files that steer the factory or later agents, else None."""
-    changed = git("diff", "--name-only", f"{entry['base']}...{entry['tip']}",
-                  cwd=state["integration_checkout"])
+    changed = changed_paths(state["integration_checkout"], entry["base"], entry["tip"])
     if changed is None: return "could not list the ticket's changes"
-    hits = [p for p in changed.splitlines() if CONTROL_DIRS & set(Path(p).parts) or Path(p).name in CONTROL_FILES
+    hits = [p for p in changed if CONTROL_DIRS & set(Path(p).parts) or Path(p).name in CONTROL_FILES
             or p.startswith(f".scratch/{state['feature']}/")]
     return f"changes workflow control files: {', '.join(hits[:3])}" if hits else None
 
@@ -832,13 +853,16 @@ def slice_hold(state, ticket, entry):
     if rules.get("areas"):
         owned = rules["areas"].get(ticket["area"])
         if not owned: return f"ticket names no known area: {ticket['area']}"
-        outside = git("diff", "--name-only", "--no-renames", span, "--", *but(owned), cwd=checkout)
+        outside = changed_paths(checkout, span, "--", *but(owned))
         if outside is None: return "could not list the ticket's changes"
-        if outside: return f"changes files outside its area {ticket['area']}: {', '.join(outside.splitlines()[:3])}"
+        if outside: return f"changes files outside its area {ticket['area']}: {', '.join(outside[:3])}"
     if rules.get("max_lines"):
         rows = git("diff", "--numstat", "--no-renames", span, "--", *but(rules.get("tests", TEST_GLOBS)), cwd=checkout)
         if rows is None: return "could not count the ticket's changes"
-        lines = sum(int(n) for row in rows.splitlines() for n in row.split("\t")[:2] if n.isdigit())
+        rows = [row.split("\t") for row in rows.splitlines()]
+        binary = [name for added, _, name in rows if added == "-"]
+        if binary: return f"cannot count the lines of a binary file: {', '.join(binary[:3])}"
+        lines = sum(int(added) + int(removed) for added, removed, _ in rows)
         if lines > rules["max_lines"]: return f"{lines} changed lines outside tests, limit {rules['max_lines']}: split it"
     return None
 
@@ -857,17 +881,17 @@ def proof_hold(state, ticket, entry):
     base, kept = entry["base"], []
     def run(commit, tests=()):
         with checkout_at(state, commit) as tree:
-            if tests and git("checkout", tip, "--", *tests, cwd=tree) is None: raise ValueError("could not add the tests")
+            if tests and git("--literal-pathspecs", "checkout", tip, "--", *tests, cwd=tree) is None: raise ValueError("could not add the tests")
             code, output, *_ = queued_gate(state["state_dir"], tree, command, run_proof)
         kept.append(f"$ {command}\n# {commit}{' plus the tests of ' + tip if tests else ''}\n{output[-4000:]}\n# exit {code}\n")
         save_text(proof_file(state, ticket["id"]), "\n".join(kept))
         if code in (None, 126, 127): raise ValueError(f"proof {'timed out' if code is None else 'could not run'}")
         return code
     try:
-        names = git("-c", "core.quotepath=off", "diff", "--name-only", "--no-renames", "--diff-filter=d", base, tip, "--",
-                    *(f":(top,glob){g}" for g in rules.get("tests", TEST_GLOBS)), cwd=checkout)
+        names = changed_paths(checkout, "--diff-filter=d", base, tip, "--",
+                              *(f":(top,glob){g}" for g in rules.get("tests", TEST_GLOBS)))
         if names is None: return "could not list the ticket's tests"
-        if run(base, names.splitlines()) == 0: return "proof already passes without the change"
+        if run(base, names) == 0: return "proof already passes without the change"
         return None if run(tip) == 0 else "proof fails with the change"
     except (OSError, ValueError, subprocess.TimeoutExpired) as error: return str(error)
 
@@ -1146,7 +1170,24 @@ def free_room(state, ledger):
     return min(state["concurrency"] - working, state["daily_ticket_cap"] - started_today(state, ledger))
 
 
+def hold_unreadable(state, ledger, out):
+    """A ticket that would start but for a "Blocked by" nobody can read goes to the person: without an entry it would
+    wait unseen while the feature is called done. Requeued with a readable line, it is a fresh ticket again."""
+    if state["mode"] not in ("running", "once"): return
+    for ticket in tickets(state["integration_checkout"], state["feature"]):
+        key = ticket["id"]
+        if ledger.get(key, {}).get("unreadable") and ledger[key]["state"] == "ready": del ledger[key]
+        if ticket["blocked_by"] is not None: continue
+        reason = f"{unreadable(ticket)}; fix the ticket file, then requeue"
+        if key in ledger and ledger[key]["state"] == "ready": move(ledger[key], "needs-you", reason)
+        elif key not in ledger and ticket["status"] == "ready-for-agent":
+            ledger[key] = {**new_entry(state, key, "needs-you", ""), "reason": reason, "unreadable": True}
+        else: continue
+        out.append(f"{key} needs you: {reason}")
+
+
 def start_tickets(state, ledger, out):
+    hold_unreadable(state, ledger, out)
     state["held"] = held(state, ledger)
     mode, room = state["mode"], free_room(state, ledger)
     for ticket in startable(state, ledger):

@@ -1833,6 +1833,114 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(self.ledger()['01']['state'], 'merged')
         self.assertTrue(self.review_log.exists())
 
+    # --- Findings of the second independent review of v0.11.0 ---
+
+    def test_a_blocked_by_line_is_read_whole_or_refused(self):
+        for text in ('01 and 02', '01; 02', '01, #02', '01, 2', '01, 10000', '01,', '01-02', '01 (first) 02',
+                     '01, and the owner', 'none until 02', 'None (after 02)'):
+            with self.subTest(text):
+                self.write_plan({'01': 'None', '02': 'None', '03': text})
+                self.assertIn(f'PROBLEM 03: cannot read Blocked by: {text}', self.cli('plan', 'demo', ok=False).stdout)
+        for text, wave in (('01, 02', 2), ('T01-first-thing, 02-second.', 2), ('01 (needs 02, 03), 02 (x)', 2),
+                           ('None - start now', 1), ('none (10x faster)', 1)):
+            with self.subTest(text):
+                self.write_plan({'01': 'None', '02': 'None', '03': text})
+                out = self.cli('plan', 'demo').stdout
+                self.assertIn('T03', next(line for line in out.splitlines() if line.startswith(f'wave {wave}:')))
+
+    def test_blockers_under_a_heading_or_on_the_next_lines_are_not_lost(self):
+        path = self.project / '.scratch' / 'demo' / 'issues' / '02-other.md'
+        for block in ('## Blocked by\n\n- 01\n', '**Blocked by:**\n- 01\n', '- **Blocked By:** 01\n',
+                      '**Blocked by:** none\n**Blocked by:** 01\n'):
+            with self.subTest(block):
+                path.write_text(TICKET.replace('**Blocked by:** None (can start immediately)\n', block))
+                self.assertIn('PROBLEM 02: cannot read Blocked by', self.cli('plan', 'demo', ok=False).stdout)
+
+    def test_an_installed_factory_holds_a_ticket_whose_blockers_it_cannot_read(self):
+        self.cli('install', '--feature', 'demo')
+        self.add_ticket('02'); self.add_ticket('03', blocked='01 and 02')  # written after the plan was checked
+        self.cli('tick')
+        entry = self.ledger()['03']
+        self.assertEqual((entry['state'], entry['reason'][:33]), ('needs-you', 'cannot read Blocked by: 01 and 02'))
+        self.finish('01'); self.cli('requeue', '03'); self.cli('tick')
+        self.assertEqual(self.ledger()['03']['state'], 'needs-you')  # still unreadable
+        self.add_ticket('03', blocked='01, 02'); self.cli('requeue', '03'); self.cli('tick')
+        self.assertNotIn('03', self.ledger())  # readable, and 02 has not merged
+        self.finish('02')
+        self.assertEqual(self.ledger()['03']['state'], 'working')
+
+    def test_a_started_ticket_is_not_restarted_before_its_corrected_blockers(self):
+        self.add_ticket('02'); self.cli('install', '--feature', 'demo'); self.cli('tick')
+        self.cli('report', '02', 'blocked', '--reason', 'needs 01', project=self.state_dir / 'worktrees' / 'demo-02')
+        self.add_ticket('02', blocked='01'); self.cli('requeue', '02'); self.cli('tick')
+        self.assertEqual(self.ledger()['02']['state'], 'ready')
+        self.finish('01')
+        self.assertEqual(self.ledger()['02']['state'], 'working')
+
+    def test_numbers_that_differ_only_in_zeros_are_the_same_ticket(self):
+        self.write_plan({'01': 'None', '001': 'None'})
+        out = self.cli('plan', 'demo', ok=False).stdout
+        self.assertIn('PROBLEM 01: more than one ticket has this number', out)
+        self.assertIn('PROBLEM 001: more than one ticket has this number', out)
+
+    def test_test_files_are_added_to_the_old_code_by_name_not_as_patterns(self):
+        for folder in ('app/i', 'app/[id]'): (self.project / folder).mkdir(parents=True)
+        (self.project / 'app/i/page.test.sh').write_text('old\n')
+        self.rules(proof=True)
+        self.ticket_header('**Proof:** `cat app/i/page.test.sh; grep -q good thing.txt`')
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.worktree / 'app/[id]').mkdir()
+        for name in ('app/[id]/page.test.sh', ':odd.test.sh', 'a"quote.test.sh'): (self.worktree / name).write_text('x\n')
+        (self.worktree / 'app/i/page.test.sh').write_text('new\n')
+        self.git('add', '-A', cwd=self.worktree); self.git('commit', '-qm', 'tests', cwd=self.worktree)
+        self.git('rm', '-q', '--cached', 'app/i/page.test.sh', cwd=self.worktree)
+        self.git('commit', '-qm', 'drop the other page', cwd=self.worktree)
+        (self.worktree / 'app/i/page.test.sh').unlink()
+        self.build(text='good\n'); self.approve()
+        entry = self.ledger()['01']
+        self.assertEqual((entry['state'], entry['reason']), ('merged', None))
+
+    def test_a_pattern_named_test_does_not_bring_in_its_neighbour(self):
+        self.rules(proof=True, tests=['app/[[]id]/**'])
+        self.ticket_header('**Proof:** `git ls-files | grep -q ^app/i/`')  # red only while the neighbour stays out
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        for folder in ('app/i', 'app/[id]'):
+            (self.worktree / folder).mkdir(parents=True); (self.worktree / folder / 'page.sh').write_text('x\n')
+        self.build(); self.approve()
+        entry = self.ledger()['01']
+        self.assertEqual((entry['state'], entry['reason']), ('merged', None))
+
+    def test_a_leftover_checkout_folder_does_not_block_the_proof(self):
+        self.rules(proof=True); self.ticket_header('**Proof:** `test -f thing.txt`')
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.state_dir / 'measure').mkdir(); (self.state_dir / 'measure' / 'left.txt').write_text('x\n')
+        self.build(); self.approve()
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def test_control_files_are_seen_when_moved_away_or_under_an_accented_folder(self):
+        (self.project / 'CLAUDE.md').write_text('rules\n'); self.git('add', '-A'); self.git('commit', '-qm', 'rules')
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        self.git('mv', 'CLAUDE.md', 'old.md', cwd=self.worktree); self.build(); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'changes workflow control files: CLAUDE.md')
+        self.cli('requeue', '01'); self.cli('tick')
+        self.git('mv', 'old.md', 'CLAUDE.md', cwd=self.worktree)
+        (self.worktree / 'caf\u00e9').mkdir(); self.build('caf\u00e9/AGENTS.md'); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'changes workflow control files: caf\u00e9/AGENTS.md')
+
+    def test_a_binary_file_does_not_slip_under_the_line_limit(self):
+        self.rules(max_lines=5)
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        self.build(text='\0' + 'x\n' * 50); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'cannot count the lines of a binary file: thing.txt')
+
+    def test_empty_areas_and_half_a_proof_command_are_refused(self):
+        self.rules(areas={})
+        self.assertIn('cannot use areas', self.cli('plan', 'demo', ok=False).stdout)
+        self.rules(proof=True)
+        for text, ok in (('`a` && `b`', False), ('None (docs only)', True), ('`a` (slow)', True), ('none', False)):
+            with self.subTest(text):
+                self.ticket_header(f'**Proof:** {text}'); self.cli('plan', 'demo', ok=ok)
+
     # --- Findings of the first independent review of v0.11.0 ---
 
     def advance_integration(self, name='other.txt'):
