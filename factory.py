@@ -21,6 +21,9 @@ from workflow import encoded, find_project, git, read_json, write_atomic
 ROOT = Path(__file__).resolve().parent
 STATE = ".engineering-workflow-state"
 GATES = Path(".engineering-workflow") / "gates.sh"
+RULES = Path(".engineering-workflow") / "factory-rules.json"
+TEST_GLOBS = ["tests/**", "test/**", "**/tests/**", "**/__tests__/**", "**/test_*", "**/*_test.*", "**/*.test.*",
+              "**/*.spec.*", "proofs/**"]
 PROTECTED = ("main", "master")
 BYPASS_REASON = ("Orca launched in bypass mode; remove it from Orca's Claude arguments "
                  "or reinstall with --allow-bypass")
@@ -452,7 +455,7 @@ def tickets(checkout, feature):
         if not number: continue
         fields = header_fields(path)
         found.append({"id": number[1], "path": path, "status": fields.get("Status", ""),
-                      "radius": radius_of(fields), "blocked_text": fields.get("Blocked by", ""),
+                      "radius": radius_of(fields), "area": fields.get("Area"), "blocked_text": fields.get("Blocked by", ""),
                       "blocked_by": re.findall(r"(?:^|,)\s*T?(\d{2,4})\b", fields.get("Blocked by", ""))})
     return sorted(found, key=lambda t: (int(t["id"]), t["path"].name))
 
@@ -470,6 +473,10 @@ def check_plan(checkout, feature):
         if ticket["blocked_text"] and not ticket["blocked_by"] and not ticket["blocked_text"].lower().startswith("none"):
             problems.append(f"{ticket['id']}: cannot read Blocked by: {ticket['blocked_text']}")
         problems += [f"{ticket['id']}: blocked by {b}, which does not exist" for b in ticket["blocked_by"] if b not in ids]
+    try: areas = factory_rules(checkout).get("areas")
+    except ValueError as error: areas, problems = None, [*problems, str(error)]
+    if areas: problems += [f"{t['id']}: **Area:** is {t['area']}, not one of {', '.join(sorted(areas))}"
+                           for t in found if t["area"] not in areas]
     graph, waves = graphlib.TopologicalSorter({t["id"]: [b for b in t["blocked_by"] if b in ids] for t in found}), []
     try: graph.prepare()
     except graphlib.CycleError as error: return [], [*problems, f"tickets block each other: {' -> '.join(error.args[1])}"]
@@ -477,6 +484,22 @@ def check_plan(checkout, feature):
         waves.append(sorted(graph.get_ready(), key=int))
         graph.done(*waves[-1])
     return waves, problems
+
+
+def factory_rules(checkout):
+    """The repo's optional rules, read on the integration branch: areas (name -> the globs it owns), max_lines
+    (changed lines outside tests) and tests (globs). ValueError when unusable: a typo must not turn a rule off."""
+    path = Path(checkout) / RULES
+    if not path.is_file(): return {}
+    globs = lambda v: isinstance(v, list) and bool(v) and all(isinstance(g, str) and g and g[0] not in "/:!" for g in v)
+    checks = {"areas": lambda v: isinstance(v, dict) and all(map(globs, v.values())),
+              "max_lines": lambda v: type(v) is int and v > 0, "tests": globs}
+    try: rules = read_json(path)
+    except ValueError: rules = None
+    if not isinstance(rules, dict): raise ValueError(f"{RULES} is not a JSON object")
+    bad = [name for name, value in rules.items() if name not in checks or not checks[name](value)]
+    if bad: raise ValueError(f"{RULES}: cannot use {', '.join(sorted(bad))}")
+    return rules
 
 
 def refuse_bad_plan(checkout, feature):
@@ -761,6 +784,27 @@ def control_files(state, entry):
     return f"changes workflow control files: {', '.join(hits[:3])}" if hits else None
 
 
+def slice_hold(state, ticket, entry):
+    """A needs-you reason when the ticket changes files its area does not own, or more lines than a person can
+    review, else None. Approving it is the exception: asking first, instead of editing next door."""
+    checkout, span = state["integration_checkout"], f"{state['integration_branch']}...{entry['branch']}"
+    but = lambda globs: [":(top)", *(f":(top,exclude,glob){g}" for g in globs)]
+    try: rules = factory_rules(checkout)
+    except ValueError as error: return str(error)
+    if rules.get("areas"):
+        owned = rules["areas"].get(ticket["area"])
+        if not owned: return f"ticket names no known area: {ticket['area']}"
+        outside = git("diff", "--name-only", "--no-renames", span, "--", *but(owned), cwd=checkout)
+        if outside is None: return "could not list the ticket's changes"
+        if outside: return f"changes files outside its area {ticket['area']}: {', '.join(outside.splitlines()[:3])}"
+    if rules.get("max_lines"):
+        rows = git("diff", "--numstat", "--no-renames", span, "--", *but(rules.get("tests", TEST_GLOBS)), cwd=checkout)
+        if rows is None: return "could not count the ticket's changes"
+        lines = sum(int(n) for row in rows.splitlines() for n in row.split("\t")[:2] if n.isdigit())
+        if lines > rules["max_lines"]: return f"{lines} changed lines outside tests, limit {rules['max_lines']}: split it"
+    return None
+
+
 def integration_checkout(state):
     checkout, target = state["integration_checkout"], state["integration_branch"]
     current = git("branch", "--show-current", cwd=checkout)
@@ -830,7 +874,8 @@ def merge_approved(state, ledger, out):
                      else next((t for t in tickets(integration_checkout(state), state["feature"]) if t["id"] == ticket), None))
             radius = found["radius"] if found else "high"
             land(state, ticket, entry, out, lambda: (  # run once the entry is validated and its gate has passed
-                control_files(state, entry) or (climb_hold(state, entry) if ticket == CLIMB else None)
+                control_files(state, entry)
+                or (climb_hold(state, entry) if ticket == CLIMB else found and slice_hold(state, found, entry))
                 or ("high blast radius: waiting for approval" if radius == "high" else None)))
 
 

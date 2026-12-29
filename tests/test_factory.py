@@ -1685,6 +1685,49 @@ class FactoryTests(unittest.TestCase):
         self.assertIn('cannot be built as written', self.cli('install', '--feature', 'demo', ok=False).stderr)
         self.assertFalse((self.state_dir / 'state.json').exists())
 
+    # --- Areas and slice size ---
+
+    def rules(self, **rules):
+        (self.project / '.engineering-workflow' / 'factory-rules.json').write_text(json.dumps(rules))
+        self.git('add', '-A'); self.git('commit', '-qm', 'factory rules')
+
+    def ticket_header(self, line):
+        path = self.project / '.scratch' / 'demo' / 'issues' / '01-thing.md'
+        path.write_text(TICKET + f'\n{line}\n')
+        self.git('add', '-A'); self.git('commit', '-qm', 'ticket header')
+
+    def test_a_ticket_merges_only_inside_its_own_area(self):
+        (self.project / 'billing').mkdir(); (self.project / 'billing' / 'old.txt').write_text('x\n')
+        self.rules(areas={'chat': ['chat/**', 'tests/chat/**'], 'billing': ['billing/**']})
+        self.ticket_header('**Area:** chat')
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.worktree / 'chat').mkdir()
+        self.git('mv', 'billing/old.txt', 'chat/old.txt', cwd=self.worktree)  # a move out of billing is billing's change
+        self.build('chat/new.txt'); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'changes files outside its area chat: billing/old.txt')
+        self.cli('approve', '01')  # the person is the exception
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def test_a_ticket_inside_its_area_merges(self):
+        self.rules(areas={'chat': ['chat/**']}); self.ticket_header('**Area:** chat')
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.worktree / 'chat').mkdir(); self.build('chat/new.txt'); self.approve()
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def test_a_ticket_too_big_to_review_waits_and_tests_do_not_count(self):
+        self.rules(max_lines=5)
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.worktree / 'tests').mkdir(); (self.worktree / 'tests' / 'a.txt').write_text('t\n' * 50)
+        self.build(text='x\n' * 6); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], '6 changed lines outside tests, limit 5: split it')
+
+    def test_unusable_rules_or_an_unknown_area_stop_the_plan(self):
+        self.rules(areas={'chat': ['chat/**']})
+        self.assertIn('PROBLEM 01: **Area:** is None, not one of chat', self.cli('plan', 'demo', ok=False).stdout)
+        for bad in ({'area': {}}, {'max_lines': 0}, {'areas': {'chat': []}}, {'areas': {'chat': ['!x']}}):
+            self.rules(**bad)
+            self.assertIn('cannot use', self.cli('plan', 'demo', ok=False).stdout)
+
 
 FAKE_AO = f"""#!{sys.executable}
 import json, os, re, subprocess, sys
