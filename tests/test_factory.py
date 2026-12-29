@@ -1653,6 +1653,38 @@ class FactoryTests(unittest.TestCase):
         (self.state_dir / 'ledger.json').write_text('not json')
         self.assertEqual(self.session(self.project)['factory'], 'unreadable')
 
+    # --- Plans of 100 or more tickets ---
+
+    def write_plan(self, blocked):
+        """Ticket files from {number: 'Blocked by' text}, committed on the integration branch."""
+        issues = self.project / '.scratch' / 'demo' / 'issues'
+        for old in issues.glob('*.md'): old.unlink()
+        for number, text in blocked.items():
+            (issues / f'{number}-thing.md').write_text(TICKET.replace('None (can start immediately)', text))
+        self.git('add', '-A'); self.git('commit', '-qm', 'plan')
+
+    def test_a_plan_of_over_100_tickets_keeps_every_ticket_and_blocker(self):
+        self.write_plan({**{f'{n:03}': 'None' for n in range(1, 121)}, '121': '100, T120', '005': '121'})
+        out = self.cli('plan', 'demo').stdout
+        self.assertIn('121 tickets, 3 waves, widest 119', out)
+        self.assertIn('wave 2: T121\nwave 3: T005\nPLAN: OK', out)
+        self.cli('install', '--feature', 'demo', '--paused')
+        self.assertIn('119 ready', self.cli('status').stdout)  # 121 waits for 100 and 120, 005 for 121
+
+    def test_a_plan_that_cannot_be_built_is_refused_with_every_reason(self):
+        self.write_plan({'01': '09', '02': '03', '03': '02', '04': 'the login ticket'})
+        issues = self.project / '.scratch' / 'demo' / 'issues'
+        (issues / 'README.md').write_text('# About these tickets\n')
+        (issues / 'extra.md').write_text(TICKET); (issues / '04-again.md').write_text(TICKET)
+        out = self.cli('plan', 'demo', ok=False).stdout
+        for problem in ('01: blocked by 09, which does not exist', 'tickets block each other: 0',
+                        '04: cannot read Blocked by: the login ticket', 'extra.md: not named NN-slug.md',
+                        '04: more than one ticket has this number'):
+            self.assertIn(f'PROBLEM {problem}', out)
+        self.assertNotIn('README', out)
+        self.assertIn('cannot be built as written', self.cli('install', '--feature', 'demo', ok=False).stderr)
+        self.assertFalse((self.state_dir / 'state.json').exists())
+
 
 FAKE_AO = f"""#!{sys.executable}
 import json, os, re, subprocess, sys

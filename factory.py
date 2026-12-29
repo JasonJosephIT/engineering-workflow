@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import graphlib
 import json
 import os
 from pathlib import Path
@@ -444,13 +445,43 @@ def radius_of(fields):
 
 
 def tickets(checkout, feature):
+    """Every ticket file, in number order: NN-slug.md, or NNN-slug.md for a plan of 100 or more."""
     found = []
-    for path in sorted((Path(checkout) / ".scratch" / feature / "issues").glob("[0-9][0-9]-*.md")):
+    for path in (Path(checkout) / ".scratch" / feature / "issues").glob("[0-9]*.md"):
+        number = re.match(r"(\d{2,4})-", path.name)
+        if not number: continue
         fields = header_fields(path)
-        found.append({"id": path.name[:2], "path": path, "status": fields.get("Status", ""),
-                      "radius": radius_of(fields),
-                      "blocked_by": re.findall(r"(?:^|,)\s*(\d\d)\b", fields.get("Blocked by", ""))})
-    return found
+        found.append({"id": number[1], "path": path, "status": fields.get("Status", ""),
+                      "radius": radius_of(fields), "blocked_text": fields.get("Blocked by", ""),
+                      "blocked_by": re.findall(r"(?:^|,)\s*T?(\d{2,4})\b", fields.get("Blocked by", ""))})
+    return sorted(found, key=lambda t: (int(t["id"]), t["path"].name))
+
+
+def check_plan(checkout, feature):
+    """(waves of ticket ids that can run side by side, problems that would stall or misorder the build)."""
+    found, problems = tickets(checkout, feature), []
+    ids = [t["id"] for t in found]
+    for path in sorted((Path(checkout) / ".scratch" / feature / "issues").glob("*.md")):
+        if path not in [t["path"] for t in found] and "Status" in header_fields(path):  # a README is fine
+            problems.append(f"{path.name}: not named NN-slug.md, so never built")
+    problems += [f"{i}: more than one ticket has this number" for i in sorted({i for i in ids if ids.count(i) > 1})]
+    for ticket in found:
+        if not ticket["status"]: problems.append(f"{ticket['id']}: no **Status:** line")
+        if ticket["blocked_text"] and not ticket["blocked_by"] and not ticket["blocked_text"].lower().startswith("none"):
+            problems.append(f"{ticket['id']}: cannot read Blocked by: {ticket['blocked_text']}")
+        problems += [f"{ticket['id']}: blocked by {b}, which does not exist" for b in ticket["blocked_by"] if b not in ids]
+    graph, waves = graphlib.TopologicalSorter({t["id"]: [b for b in t["blocked_by"] if b in ids] for t in found}), []
+    try: graph.prepare()
+    except graphlib.CycleError as error: return [], [*problems, f"tickets block each other: {' -> '.join(error.args[1])}"]
+    while graph.is_active():
+        waves.append(sorted(graph.get_ready(), key=int))
+        graph.done(*waves[-1])
+    return waves, problems
+
+
+def refuse_bad_plan(checkout, feature):
+    problems = check_plan(checkout, feature)[1]
+    if problems: raise ValueError("The plan cannot be built as written:\n" + "\n".join(problems))
 
 
 def approved_climb(checkout, feature):
@@ -1165,6 +1196,7 @@ def install(args):
         raise ValueError(f"Integration branch {branch!r} does not exist")
     if branch in PROTECTED: raise ValueError(f"The integration branch cannot be {branch}")
     if not tickets(checkout, args.feature): raise ValueError(f"No ticket files in .scratch/{args.feature}/issues/")
+    refuse_bad_plan(checkout, args.feature)
     check_climb(checkout, args.feature)
     if not (checkout / GATES).is_file():
         raise ValueError(f"No gate script at {GATES}. Save and commit this starter, then install again:\n"
@@ -1347,10 +1379,24 @@ def queue(args):
                 raise ValueError(f"{name} is already in this factory")
             if not tickets(state["integration_checkout"], name):
                 raise ValueError(f"No ticket files in .scratch/{name}/issues/ on {state['integration_branch']}")
+            refuse_bad_plan(state["integration_checkout"], name)
             check_climb(state["integration_checkout"], name)
             state["next_features"] = queued = [*queued, name]
             save(directory / "state.json", state)
     print(f"next: {', '.join(queued) or 'nothing queued'}")
+
+
+def plan(args):
+    """Check a feature's tickets and print them by wave; needs no installed factory."""
+    checkout, feature = find_project(args.project), args.ticket or args.feature
+    found = {t["id"]: t for t in tickets(checkout, feature)} if feature else {}
+    if not found: raise ValueError(f"No ticket files in .scratch/{feature}/issues/")
+    waves, problems = check_plan(checkout, feature)
+    print(f"{len(found)} tickets, {len(waves)} waves, widest {max(map(len, waves), default=0)}")
+    for number, wave in enumerate(waves, 1):
+        print(f"wave {number}: " + " ".join(f"T{i}" for i in wave))
+    print("\n".join(f"PROBLEM {p}" for p in problems) or "PLAN: OK")
+    return 1 if problems else 0
 
 
 def set_setting(args):
@@ -1410,8 +1456,8 @@ def go(args, mode):
 def add_parser(sub):
     f = sub.add_parser("factory", help="Unattended per-ticket builds through Orca or AO")
     f.add_argument("action", choices=("install", "uninstall", "status", "set", "tick", "gate", "report", "precheck",
-                                      "pause", "resume", "cycle", "approve", "requeue", "queue"))
-    f.add_argument("ticket", nargs="?", help="the ticket id, set's setting, or queue's feature")
+                                      "pause", "resume", "cycle", "approve", "requeue", "queue", "plan"))
+    f.add_argument("ticket", nargs="?", help="the ticket id, set's setting, or queue's or plan's feature")
     f.add_argument("result", nargs="?", help="report: approved|blocked; set: the value")
     f.add_argument("--project", default="."); f.add_argument("--feature")
     f.add_argument("--integration-branch", help="Default: the branch checked out in the project")
@@ -1432,5 +1478,5 @@ def run(args):
                "report": report, "precheck": precheck,
                "tick": lambda a: (spawn_tick if a.detach else tick)(state_dir(a.project)),
                "pause": pause, "resume": lambda a: go(a, "running"), "cycle": lambda a: go(a, "once"),
-               "approve": approve, "requeue": requeue, "queue": queue}
+               "approve": approve, "requeue": requeue, "queue": queue, "plan": plan}
     return actions[args.action](args) or 0
