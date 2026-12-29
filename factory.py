@@ -1,7 +1,6 @@
 """Factory mode: build a feature's tickets unattended, one Orca or AO worker per ticket."""
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import graphlib
 import json
 import os
@@ -17,7 +16,11 @@ import subprocess
 import sys
 import time
 
-from workflow import encoded, find_project, git, read_json, write_atomic
+from workflow import encoded, find_project, git, patient, read_json, write_atomic
+
+WINDOWS = os.name == "nt"
+if WINDOWS: import windows; fcntl = windows  # the same flock names
+else: import fcntl
 
 ROOT = Path(__file__).resolve().parent
 STATE = ".engineering-workflow-state"
@@ -42,29 +45,39 @@ REVIEW = "review"  # the ledger id of the feature's final review, run last; it m
 WORKTREES = (STATE, "factory", "worktrees")
 CONTROL_DIRS = {".engineering-workflow", ".claude", ".codex", ".agents", ".gemini"}
 CONTROL_FILES = {"claude.md", "agents.md", "gemini.md", ".gitignore", ".gitattributes", ".gitmodules"}  # in lower case: macOS and Windows ignore it
-
-
 SUBMODULES = "--ignore-submodules=none"  # .gitmodules can tell git diff and git status to leave a submodule's changes out
+NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # Windows has no FIFO files to block on
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def save(path, value): write_atomic(path, encoded(value))
 def save_text(path, text): write_atomic(path, text.encode("utf-8", "replace"))
 def proof_file(state, ticket): return Path(state["state_dir"]) / "proofs" / f"{ticket}.txt"
-def workflow_command(*args): return shlex.join(map(str, (sys.executable, ROOT / "workflow.py", "factory", *args)))
+def slashed(path): return str(path).replace("\\", "/") if WINDOWS else str(path)  # what bash and PowerShell both read
+def workflow_command(*args): return shlex.join(map(slashed, (sys.executable, ROOT / "workflow.py", "factory", *args)))
+
+
+def tool(name):
+    """The full path of a command-line tool, or None. A .cmd wrapper is refused: cmd.exe would read the quotes, <, >
+    and line breaks of a worker's brief as its own."""
+    path = shutil.which(name)
+    if WINDOWS and path and path.lower().endswith((".cmd", ".bat")):
+        raise ValueError(f"{path} is a batch file; point ORCA_CLI_COMMAND or AO_CLI_COMMAND at the .exe it starts")
+    return path
 
 
 # --- Orca adapter: the only code that calls the orca CLI -------------------------
 
 def orca_executable():
     name = os.environ.get("ORCA_CLI_COMMAND") or ("orca-ide" if sys.platform.startswith("linux") else "orca")
-    path = shutil.which(name)
+    path = tool(name)
     if not path: raise ValueError(f"Orca CLI not found ({name})")
     return path
 
 
 def orca(*args, check=True):
-    result = subprocess.run([orca_executable(), *args, "--json"], text=True, capture_output=True, timeout=60)
+    result = subprocess.run([orca_executable(), *args, "--json"], text=True, encoding="utf-8",
+                            errors="replace", capture_output=True, timeout=60)
     try:
         data = json.loads(result.stdout)
     except json.JSONDecodeError:
@@ -86,7 +99,7 @@ def set_card(worktree, status, comment=None):
 
 def register_heartbeat(state):
     if state.get("runner") == "ao":
-        return register_systemd(state) if heartbeat_backend() == "systemd" else register_launchd(state)
+        return {"systemd": register_systemd, "launchd": register_launchd, "schtasks": register_task}[heartbeat_backend()](state)
     checkout = state["integration_checkout"]
     result = orca("automations", "create", "--name", f"factory {state['feature']}", "--trigger", "hourly",
                   "--provider", "claude", "--workspace", f"path:{checkout}",
@@ -98,7 +111,8 @@ def register_heartbeat(state):
 
 def remove_heartbeat(automation_id):
     if automation_id.startswith(HEARTBEAT_PREFIX):
-        return remove_systemd(automation_id) if unit_path(automation_id, "timer").exists() else remove_launchd(automation_id)
+        if unit_path(automation_id, "timer").exists(): return remove_systemd(automation_id)
+        return windows.remove(automation_id) if WINDOWS else remove_launchd(automation_id)
     orca("automations", "remove", automation_id)
 
 
@@ -122,7 +136,7 @@ def stop_worker(handle):
     return not worker_alive(handle)
 
 
-# --- AO adapter: the only code that calls the ao CLI, launchctl or systemctl -------
+# --- AO adapter: the only code that calls the ao CLI, launchctl or systemctl (Task Scheduler: windows.py) -------
 # AO handles are "ao:<session id>"; Orca handles are bare terminal handles, so old ledgers keep working.
 
 AO_ENV_DROP = ("AO_SESSION_ID", "AO_PROJECT_ID", "AO_ISSUE_ID")  # act as the factory, not the calling session
@@ -136,7 +150,7 @@ def is_ao(handle): return isinstance(handle, str) and handle.startswith("ao:")
 
 def ao_executable():
     name = os.environ.get("AO_CLI_COMMAND") or "ao"
-    path = shutil.which(name)
+    path = tool(name)
     if not path: raise ValueError(f"AO CLI not found ({name})")
     return path
 
@@ -144,8 +158,8 @@ def ao_executable():
 def ao(*args, reply=True, timeout=120):
     """Run the ao CLI; its JSON reply when `reply`, else its text. Raises ValueError on failure."""
     env = {k: v for k, v in os.environ.items() if k not in AO_ENV_DROP}
-    result = subprocess.run([ao_executable(), *args, *(["--json"] if reply else [])], text=True,
-                            capture_output=True, timeout=timeout, env=env)
+    result = subprocess.run([ao_executable(), *args, *(["--json"] if reply else [])], text=True, encoding="utf-8",
+                            errors="replace", capture_output=True, timeout=timeout, env=env)
     if result.returncode != 0:
         raise ValueError(f"ao {' '.join(args[:2])} failed: {(result.stderr or result.stdout).strip() or 'no detail'}")
     if not reply: return result.stdout
@@ -211,17 +225,19 @@ def plist_path(label): return Path.home() / "Library" / "LaunchAgents" / f"{labe
 
 
 def heartbeat_backend():
-    """launchd on macOS, a systemd user timer on Linux; EW_FACTORY_HEARTBEAT overrides (tests, odd hosts)."""
+    """launchd on macOS, a systemd user timer on Linux (EW_FACTORY_HEARTBEAT overrides: tests, odd hosts), a Task
+    Scheduler job on Windows."""
+    if WINDOWS: return "schtasks"
     choice = os.environ.get("EW_FACTORY_HEARTBEAT") or ("systemd" if sys.platform.startswith("linux") else "launchd")
     if choice not in ("launchd", "systemd"): raise ValueError(f"EW_FACTORY_HEARTBEAT must be launchd or systemd, not {choice!r}")
     return choice
 
 
 def heartbeat_job(state):
-    """The label, environment, log path and shell script both heartbeat backends run every hour."""
+    """The label, environment, log path and shell script the heartbeat runs every hour."""
     checkout, label = state["integration_checkout"], f"{HEARTBEAT_PREFIX}{state['ao_project']}.{state['feature']}"
     tools = dict.fromkeys(str(Path(p).parent) for p in (ao_executable(), shutil.which("git") or "/usr/bin/git"))
-    env = {"PATH": os.pathsep.join([*tools, "/usr/bin", "/bin"])}
+    env = {"PATH": os.pathsep.join([*tools, *([] if WINDOWS else ["/usr/bin", "/bin"])])}
     if os.environ.get("AO_DATA_DIR"): env["AO_DATA_DIR"] = os.environ["AO_DATA_DIR"]
     log = str(Path(state["state_dir"]) / "heartbeat.log")
     script = f"{workflow_command('precheck', '--project', checkout)} && {workflow_command('tick', '--project', checkout)}"
@@ -285,6 +301,13 @@ def register_launchd(state):
 def remove_launchd(label):
     try: launchctl("bootout", f"gui/{os.getuid()}/{label}")
     finally: plist_path(label).unlink(missing_ok=True)
+
+
+def register_task(state):
+    """An hourly Task Scheduler job: precheck, then tick, while the person is signed in; returns its label."""
+    label, env, *_ = heartbeat_job(state)
+    windows.register(label, state["integration_checkout"], state["state_dir"], env)
+    return label
 
 
 def close_hint(handle):
@@ -418,8 +441,8 @@ def ao_ticket_branch(path):
 
 def read_regular(path):
     """read_json that never blocks: a FIFO or any other non-regular file raises ValueError."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-    with os.fdopen(fd) as stream:
+    fd = patient(lambda: os.open(path, os.O_RDONLY | NONBLOCK))
+    with os.fdopen(fd, encoding="utf-8") as stream:
         if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError(f"{Path(path).name} is not a regular file")
         return json.loads(stream.read())
 
@@ -445,7 +468,7 @@ def counters(worktree, change=None, reset=False):
     Raises ValueError for a file that is not valid counters: the worker can write it, so callers fail closed.
     Never blocks: a busy lock raises TimeoutError, a FIFO or other non-regular file ValueError."""
     path = Path(worktree) / STATE / "factory-turns.json"
-    fd = os.open(path.with_name("factory-turns.lock"), os.O_RDWR | os.O_CREAT | os.O_NONBLOCK, 0o644)
+    fd = os.open(path.with_name("factory-turns.lock"), os.O_RDWR | os.O_CREAT | NONBLOCK, 0o644)
     with os.fdopen(fd, "r+") as lock:
         if not stat.S_ISREG(os.fstat(fd).st_mode): raise ValueError("factory-turns.lock is not a regular file")
         lock_within(lock, fcntl.LOCK_EX if change or reset else fcntl.LOCK_SH)
@@ -707,20 +730,28 @@ def tick_lock(directory, wait=None):
 # --- Gate -------------------------------------------------------------------------
 
 def run_bash(args, cwd, minutes):
-    """Run bash in cwd, in its own process group; (stdout, stderr, exit code), killed after `minutes` (code None)."""
-    bash = subprocess.Popen(["bash", *args], cwd=cwd, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, start_new_session=True)
+    """Run bash in cwd; (stdout, stderr, exit code), killed with all it started after `minutes` (code None).
+    Windows also ends what is left when bash itself is done: a process with its folder in the tree would lock it."""
+    options = dict(cwd=cwd, encoding="utf-8", errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if WINDOWS:
+        tree = windows.Tree([windows.bash(), *args], **options)
+        bash, kill = tree.process, tree.kill
+    else:
+        bash = subprocess.Popen(["bash", *args], start_new_session=True, **options)
+        kill = lambda: os.killpg(bash.pid, signal.SIGKILL)
     try:
         return (*bash.communicate(timeout=minutes * 60), bash.returncode)
     except subprocess.TimeoutExpired:
-        os.killpg(bash.pid, signal.SIGKILL)
+        kill()
         return (*bash.communicate(), None)
+    finally:
+        if WINDOWS: kill()
 
 
 def run_gate(cwd, script, minutes):
     """Run `script` in cwd, failed after `minutes`."""
     if not script.is_file(): return False, f"GATES: FAIL missing {GATES}"
-    stdout, stderr, code = run_bash([str(script)], cwd, minutes)
+    stdout, stderr, code = run_bash([slashed(script)], cwd, minutes)
     if code is None: stdout += "GATES: FAIL timeout\n"
     lines = stdout.splitlines()
     return bool(lines) and lines[-1] == "GATES: PASS", stdout + stderr
@@ -802,13 +833,18 @@ def move_branch(checkout, branch, old, new):
     return moved
 
 
+def remove_tree(path):
+    if WINDOWS: windows.remove_tree(path)
+    else: shutil.rmtree(path, ignore_errors=True)
+
+
 @contextmanager
 def checkout_at(state, commit):
     """A throwaway checkout of `commit` in the state dir: nothing left in it reaches a branch. ValueError when
     git cannot make it."""
     checkout, tree = state["integration_checkout"], Path(state["state_dir"]) / "measure"
     git("worktree", "remove", "--force", str(tree), cwd=checkout, timeout=300)  # left by a tick that died
-    shutil.rmtree(tree, ignore_errors=True)  # git leaves a folder it has no record of; add --force clears a stale record
+    remove_tree(tree)  # git leaves a folder it has no record of; add --force clears a stale record
     if git("worktree", "add", "--force", "--detach", str(tree), commit, cwd=checkout, timeout=300) is None:
         raise ValueError(f"could not check out {commit[:12]}")
     try: yield tree
@@ -1021,8 +1057,8 @@ def review_ticket(state, name, entry):
         try:
             if not found: raise ValueError("no ticket file")
             with checkout_at(state, tip) as tree:
-                stdout, stderr, status = run_bash([str(script), str(found["path"]), entry["base"], tip,
-                                                   str(proof_file(state, name)), code], tree, state["max_minutes"])
+                stdout, stderr, status = run_bash([slashed(script), slashed(found["path"]), entry["base"], tip,
+                                                   slashed(proof_file(state, name)), code], tree, state["max_minutes"])
         except (OSError, ValueError, subprocess.TimeoutExpired) as error: return f"review could not run: {error}", False
         last = (stdout.strip().splitlines() or [""])[-1].strip()
         verdict = {f"REVIEW: PASS {code}": "passed", f"REVIEW: FAIL {code}": "refused"}.get(last, "no verdict on")
@@ -1118,6 +1154,19 @@ def undo_landing(state, entry):
         swap_files(checkout, made, base)
 
 
+def drop_empty(path):
+    """Remove a folder tree that has no files left, waiting a moment for a process that is ending; False when it stays."""
+    for _ in range(20):
+        found = list(os.walk(path, topdown=False))
+        if any(files for _, _, files in found): return False
+        for folder, *_ in found:
+            try: os.rmdir(folder)
+            except OSError: pass
+        if not os.path.exists(path): return True
+        time.sleep(0.25)
+    return False
+
+
 def worktree_record(repo, path):
     """What git has on file for the worktree at `path`: HEAD, branch or detached, locked; {} when there is none.
     ValueError when git cannot say."""
@@ -1151,7 +1200,9 @@ def clean_up(state, ticket, entry, out):
         force = review and tree.is_dir() and git("branch", "--show-current", cwd=tree) == entry["branch"]
         # without --force git keeps a worktree with changes: work a worker left after its report
         if git("worktree", "remove", *(["--force"] if force else []), str(tree), cwd=checkout, timeout=300) is None and tree.exists():
-            raise ValueError("it has changes that did not merge")
+            if worktree_record(checkout, tree): raise ValueError("it has changes that did not merge")
+            # git found it clean and dropped it, but a process that is still ending holds the folder (Windows)
+            if not drop_empty(tree): raise ValueError("it is merged, but its folder is still in use or has new files")
     except (ValueError, subprocess.TimeoutExpired) as error:
         out.append(f"worktree for {ticket} kept: {error}: {tree}")
         return
@@ -1272,7 +1323,7 @@ def make_branch(state, branch):
     if git("branch", branch, state["integration_branch"], cwd=checkout) is None:
         return False
     remote = git("remote", cwd=checkout)
-    if remote and git("push", remote.splitlines()[0], branch, cwd=checkout) is None:
+    if remote and git("push", remote.splitlines()[0], branch, cwd=checkout, timeout=300) is None:
         git("branch", "-D", branch, cwd=checkout)
         return False  # push rejected: someone else claimed it
     return True
@@ -1744,11 +1795,17 @@ def report(args):
 
 
 def spawn_tick(directory):
-    """Start tick detached from the caller (an agent's tool call has a timeout); its output goes to tick.log."""
-    checkout = read_json(Path(directory) / "state.json")["integration_checkout"]
+    """Start tick detached from the caller (an agent's tool call has a timeout); its output goes to tick.log
+    (heartbeat.log when Task Scheduler runs it)."""
+    state = read_json(Path(directory) / "state.json")
+    checkout, job = state["integration_checkout"], state["automation_id"]
+    if WINDOWS and isinstance(job, str) and job.startswith(HEARTBEAT_PREFIX):
+        try: return windows.tick_now(job, directory)
+        except (OSError, ValueError, subprocess.SubprocessError): pass  # the task is gone: tick from here
     with open(Path(directory) / "tick.log", "a") as log:
         subprocess.Popen([sys.executable, "-B", str(ROOT / "workflow.py"), "factory", "tick", "--project", checkout],
-                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                         creationflags=windows.HIDDEN if WINDOWS else 0)
 
 
 def approve(args):

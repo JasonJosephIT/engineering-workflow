@@ -12,3 +12,31 @@ jobs:
           python-version: '3.11'
       - run: python -B workflow.py verify
       - run: python -B -m unittest discover -s tests -v
+  windows:
+    # ponytail: shards by test number; every process start is slow on Windows
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python -B workflow.py verify
+      - shell: python
+        run: |
+          import os, subprocess, sys, unittest
+          def ids(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite): yield from ids(item)
+                  else: yield item.id()
+          sys.path.insert(0, os.getcwd())
+          names = ["test_factory", "test_factory_windows"]
+          found = sorted(ids(unittest.defaultTestLoader.loadTestsFromNames([f"tests.{n}" for n in names])))
+          mine = found[int(os.environ["SHARD"])::6]
+          assert mine and not [i for i in found if "_FailedTest" in i], found[:3]
+          sys.exit(subprocess.run([sys.executable, "-B", "-m", "unittest", "-v", *mine]).returncode)

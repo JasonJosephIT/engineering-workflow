@@ -15,6 +15,7 @@
     "workflow.py",
     "reviews.py",
     "factory.py",
+    "windows.py",
     "graphmap.py",
     "workflow.lock.json",
     "VERSION",

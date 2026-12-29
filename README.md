@@ -132,14 +132,20 @@ card, or (AO) arrives as a NEEDS YOU message to the project's AO orchestrator se
 
 With `--runner ao`, workers are `claude-code` sessions that AO spawns on each
 ticket's claim branch, in worktrees AO owns. A launchd job on macOS, or a systemd
-user timer on Linux (no agent session), runs `factory precheck && factory tick` hourly. The factory reuses a live AO
+user timer on Linux, or a Task Scheduler job on Windows (no agent session), runs `factory precheck && factory tick` hourly. The factory reuses a live AO
 orchestrator for the project, or spawns one, and sends it each NEEDS YOU; it only
 relays. A ticket that needs you also has its AO board card renamed
 "NEEDS YOU: factory <feature> NN". After a merge, the ticket's worktree and local
 claim branch are removed (the work lives on the integration branch); a ticket that
-needs you keeps both until it merges. Needs the `ao` CLI, the repo registered as an AO project, and macOS or Linux with systemd (lingering on, as AO's host installer sets). The
+needs you keeps both until it merges. Needs the `ao` CLI, the repo registered as an AO project, and macOS, Linux with systemd
+(lingering on, as AO's host installer sets), or Windows. The
 factory refuses a worker when the AO project's permission mode is
 `bypass-permissions` unless installed with `--allow-bypass`.
+
+**On Windows** the factory runs natively, without WSL. Gates, proofs and reviews run in the bash of Git for Windows. When
+one ends or runs out of time, everything it started ends with it. The hourly task runs while you are signed in, and a
+worker's report starts that same task, so its log is `heartbeat.log`. `AO_CLI_COMMAND` must be an `.exe`, not a `.cmd`
+wrapper. Put `python3` in a gate only if it is Python on that PC and not the Microsoft Store stub.
 
 The Orca runner needs the Orca CLI, the repo registered in Orca, an integration branch that is
 not main/master, and a committed `.engineering-workflow/gates.sh` whose last
