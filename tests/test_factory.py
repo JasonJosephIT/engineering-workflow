@@ -1728,6 +1728,46 @@ class FactoryTests(unittest.TestCase):
             self.rules(**bad)
             self.assertIn('cannot use', self.cli('plan', 'demo', ok=False).stdout)
 
+    # --- The merged commit is the checked commit; red-to-green proof ---
+
+    def test_a_commit_made_while_the_gate_runs_never_merges(self):
+        (self.project / '.engineering-workflow' / 'gates.sh').write_text(
+            'echo late > late.txt; git add late.txt; git commit -qm late\necho "GATES: PASS"\n')
+        self.git('add', '-A'); self.git('commit', '-qm', 'a worker that keeps going')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'the ticket branch moved while it was being checked')
+        self.assertFalse((self.project / 'late.txt').exists())
+
+    def proof_run(self, thing, test='grep -q good thing.txt', header='**Proof:** `bash tests/proof.sh`'):
+        """One ticket under the proof rule; returns its ledger entry after the worker reports."""
+        self.rules(proof=True); self.ticket_header(header)
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        (self.worktree / 'tests').mkdir(); (self.worktree / 'tests' / 'proof.sh').write_text(test + '\n')
+        self.build(text=thing); self.approve()
+        return self.ledger()['01']
+
+    def test_a_proof_that_goes_red_to_green_merges_and_is_kept(self):
+        self.assertEqual(self.proof_run('good\n')['state'], 'merged')
+        kept = (self.state_dir / 'proofs' / '01.txt').read_text()
+        self.assertLess(kept.index('# exit 2'), kept.index('# exit 0'))  # grep: no such file, then found
+        self.assertFalse((self.state_dir / 'measure').exists())
+
+    def test_a_proof_that_passes_without_the_change_is_held(self):
+        self.assertEqual(self.proof_run('good\n', test='true')['reason'], 'proof already passes without the change')
+
+    def test_a_proof_that_fails_with_the_change_is_held(self):
+        self.assertEqual(self.proof_run('bad\n')['reason'], 'proof fails with the change')
+
+    def test_a_proof_that_cannot_run_is_not_a_red_test(self):
+        entry = self.proof_run('good\n', header='**Proof:** `no-such-command-here`')
+        self.assertEqual(entry['reason'], 'proof could not run')
+
+    def test_the_plan_wants_a_proof_or_a_reason_for_none(self):
+        self.rules(proof=True)
+        self.assertIn('PROBLEM 01: **Proof:** needs', self.cli('plan', 'demo', ok=False).stdout)
+        self.ticket_header('**Proof:** none (docs only)')
+        self.assertIn('PLAN: OK', self.cli('plan', 'demo').stdout)
+
 
 FAKE_AO = f"""#!{sys.executable}
 import json, os, re, subprocess, sys
