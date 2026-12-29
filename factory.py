@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parent
 STATE = ".engineering-workflow-state"
 GATES = Path(".engineering-workflow") / "gates.sh"
 RULES = Path(".engineering-workflow") / "factory-rules.json"
+REVIEW_SCRIPT = Path(".engineering-workflow") / "review.sh"  # optional; skills/factory/review.sh is a starter
 TEST_GLOBS = ["tests/**", "test/**", "**/tests/**", "**/__tests__/**", "**/test_*", "**/*_test.*", "**/*.test.*",
               "**/*.spec.*", "proofs/**"]
 PROTECTED = ("main", "master")
@@ -863,6 +864,39 @@ def proof_hold(state, ticket, entry):
     except (OSError, ValueError, subprocess.TimeoutExpired) as error: return str(error)
 
 
+def ticket_named(state, name):
+    """A ticket (or the climb) as the integration branch has it, the only copy to trust, or None."""
+    if name == CLIMB: return climb_ticket(state)
+    return next((t for t in tickets(integration_checkout(state), state["feature"]) if t["id"] == name), None)
+
+
+def review_ticket(state, name, entry):
+    """(needs-you reason or None, whether it is findings a worker can fix). The factory starts the reviewer itself,
+    from the integration branch's review.sh, in a throwaway checkout of the exact commit about to merge: it wrote
+    none of the code, and a fix always comes back here as a new commit. The last line must be REVIEW: PASS <commit>
+    (or FAIL); a commit cannot hold its own hash, so nothing written in the change can answer for the reviewer.
+    ponytail: runs under the tick lock like the gate; review outside it if waiting reviews ever cap the merge rate."""
+    checkout, tip, found = state["integration_checkout"], entry["tip"], ticket_named(state, name)
+    script = Path(checkout) / REVIEW_SCRIPT
+    if not script.is_file(): return None, False
+    if tip == entry.get("refused"):  # asking again until a reviewer says yes is not a fix
+        return f"nothing changed since the review refused it: {entry.get('findings')}", False
+    kept = Path(state["state_dir"]) / "reviews" / f"{name}-{tip[:12]}.md"
+    try:
+        if not found: raise ValueError("no ticket file")
+        base = git("merge-base", state["integration_branch"], tip, cwd=checkout)
+        with checkout_at(state, tip) as tree:
+            stdout, stderr, code = run_bash([str(script), str(found["path"]), base, tip, str(proof_file(state, name))],
+                                            tree, state["max_minutes"])
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error: return f"review could not run: {error}", False
+    save_text(kept, stdout + stderr)
+    last = (stdout.strip().splitlines() or [""])[-1].strip()
+    if code == 0 and last == f"REVIEW: PASS {tip}": return None, False
+    if last != f"REVIEW: FAIL {tip}": return f"review gave no verdict: {kept}", False
+    entry.update(refused=tip, findings=str(kept))
+    return f"review found problems: {kept}", True
+
+
 def integration_checkout(state):
     checkout, target = state["integration_checkout"], state["integration_branch"]
     current = git("branch", "--show-current", cwd=checkout)
@@ -901,11 +935,22 @@ def valid(state, ticket, entry):
     return worktree == Path(new_entry(state, ticket, "", "")["worktree"]).resolve()
 
 
-def land(state, ticket, entry, out, hold=None):
-    """Gate, then merge; a failure or a reason from `hold()` leaves the ticket in needs-you. Returns True when merged."""
+def land(state, ticket, entry, out, hold=None, accepted=None):
+    """Gate, review, then merge; a failure or a reason from `hold()` leaves the ticket in needs-you, except that
+    the first review with findings sends it back to its worker once. `accepted` is a refused commit whose findings
+    the person accepts: it merges without another review while the branch is still at it. Returns True when merged."""
     review = ticket == REVIEW  # nothing to gate or merge: its findings are a file in the state dir
-    reason = ((None if valid(state, ticket, entry) else "ledger entry failed validation")
-              or (None if review else gate_ticket(state, entry) or (hold and hold()) or merge_ticket(state, entry)))
+    reason, fixable = None if valid(state, ticket, entry) else "ledger entry failed validation", False
+    if not reason and not review:
+        accepted = accepted and accepted == git("rev-parse", f"refs/heads/{entry['branch']}", cwd=state["integration_checkout"])
+        reason = gate_ticket(state, entry) or (hold and hold())
+        if not reason and not accepted: reason, fixable = review_ticket(state, ticket, entry)
+        reason = reason or merge_ticket(state, entry)
+    if fixable and not entry.get("review_rounds"):
+        entry["review_rounds"] = 1
+        move(entry, "ready", reason)  # the next start relaunches the worker with the findings
+        out.append(f"{ticket} back to its worker: {reason}")
+        return False
     if reason:
         move(entry, "needs-you", reason)
         out.append(f"{ticket} needs you: {reason}")
@@ -930,9 +975,7 @@ def merge_approved(state, ledger, out):
             if land(state, ticket, entry, out):
                 ping(state, f"BUILT: final review of {state['feature']} is in, nothing needs you: {review_file(state)}", out)
         elif entry["state"] == "approved":
-            # ticket files are only trustworthy on the integration branch
-            found = (climb_ticket(state) if ticket == CLIMB
-                     else next((t for t in tickets(integration_checkout(state), state["feature"]) if t["id"] == ticket), None))
+            found = ticket_named(state, ticket)
             radius = found["radius"] if found else "high"
             land(state, ticket, entry, out, lambda: (  # run once the entry is validated and its gate has passed
                 control_files(state, entry)
@@ -940,13 +983,14 @@ def merge_approved(state, ledger, out):
                 or ("high blast radius: waiting for approval" if radius == "high" else None)))
 
 
-def worker_brief(state, ticket, worktree):
+def worker_brief(state, ticket, worktree, findings=None):
     path = Path(worktree) / Path(ticket["path"]).relative_to(state["integration_checkout"])
     kind = ("climb brief). Climb file" if ticket["id"] == CLIMB else "worker brief). Ticket")
     return (f"Use the aew-factory skill ({kind}: {path}. Ticket id: {ticket['id']}. "
             f"Gate: {workflow_command('gate', '--ticket', ticket['id'], '--project', worktree)}. "
             f"Report: {workflow_command('report', ticket['id'], 'approved', '--detach', '--project', worktree)}"
-            f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", if stuck).')
+            f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", if stuck).'
+            + (f" An independent review refused your last commit: fix what {findings} lists, nothing else." if findings else ""))
 
 
 def review_brief(state, entry):
@@ -1024,7 +1068,8 @@ def launch(state, entry, ticket, out, started=None):
             move(entry, "needs-you", reason)
             out.append(f"{ticket['id']} needs you: {reason}")
             return
-        brief = review_brief(state, entry) if ticket["id"] == REVIEW else worker_brief(state, ticket, entry["worktree"])
+        brief = review_brief(state, entry) if ticket["id"] == REVIEW else worker_brief(state, ticket, entry["worktree"],
+                                                                                              entry.get("findings"))
         if ao_runner: ao_send(entry["worker_handle"], brief)
         else: entry["worker_handle"] = launch_worker(entry["worktree"], brief)
     except ValueError as error:
@@ -1447,7 +1492,7 @@ def approve(args):
             raise ValueError(f"Ticket {args.ticket} was not approved by its worker; requeue it instead")
         out = []
         try:
-            merged = land(state, args.ticket, entry, out)
+            merged = land(state, args.ticket, entry, out, accepted=entry.get("refused"))
         finally:
             update_cards(state, ledger, out)
             save(directory / "ledger.json", ledger)
