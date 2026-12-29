@@ -624,8 +624,9 @@ def card(state, ticket, entry, out):
     entry["card"] = [status, comment]
 
 
-def file_report(entry, result, reason, slowed_by):
-    entry["slowed_by"], entry["reported"] = slowed_by, result
+def file_report(entry, result, reason, slowed_by, tip=None):
+    """`tip` is the commit the worker reported on: only that one is checked, until the person says otherwise."""
+    entry["slowed_by"], entry["reported"], entry["checking"] = slowed_by, result, tip
     if result == "approved": move(entry, "approved")
     else: move(entry, "needs-you", reason or "blocked")
 
@@ -640,7 +641,7 @@ def take_reports(directory, ledger):
     for path in paths:
         try:
             data, entry = read_regular(path), ledger.get(path.stem)
-            words = (data["result"], data.get("reason"), data.get("slowed_by"))
+            words = (data["result"], data.get("reason"), data.get("slowed_by"), data.get("tip"))
             if (entry and entry["state"] == "working" and words[0] in ("approved", "blocked")
                     and all(isinstance(w, (str, type(None))) for w in words)):
                 file_report(entry, *words)
@@ -810,15 +811,19 @@ def climb_hold(state, entry):
             f"({'lower' if lower else 'higher'} is better)")
 
 
-def gate_ticket(state, entry):
+def gate_ticket(state, entry, persist):
     """Return a needs-you reason, or None when the ticket branch, brought up to the integration tip, is clean
     and passes its gate. The tree that is gated is then the tree that merges: tickets that each pass alone
-    cannot break the integration branch together."""
+    cannot break the integration branch together. `checking` is the only commit it may start from: what the worker
+    reported, or what a tick was checking when it died."""
     worktree, target = entry["worktree"], state["integration_branch"]
     if git("status", "--porcelain", cwd=worktree) != "":
         return "uncommitted changes in the worktree"
     if git("branch", "--show-current", cwd=worktree) != entry["branch"]:  # the gate would test a tree that never merges
         return f"worktree is not on {entry['branch']}"
+    head = git("rev-parse", "HEAD", cwd=worktree)
+    if entry.get("checking") not in (None, head): return MOVED
+    entry["checking"] = head
     entry["base"] = git("rev-parse", f"refs/heads/{target}", cwd=worktree)  # the merge lands on this commit or not at all
     try: joined = git("merge", "--no-edit", "-m", f"Merge branch '{target}' into {entry['branch']}", entry["base"],
                       cwd=worktree, timeout=300)
@@ -830,6 +835,8 @@ def gate_ticket(state, entry):
     entry["tip"] = git("rev-parse", "HEAD", cwd=worktree)  # what is gated, proven, reviewed and merged from here on
     # a worker that reset its branch right after the join would merge without the other tickets' work, so undo it
     if git("merge-base", "--is-ancestor", entry["base"], entry["tip"], cwd=worktree) is None: return MOVED
+    entry["checking"] = entry["tip"]
+    persist()  # should this tick die, a commit made meanwhile is not mistaken for the one it was checking
     # the integration branch's script: the worker can rewrite the ticket branch's copy
     passed, output, waited, ran = queued_gate(state["state_dir"], entry["worktree"],
                                               Path(state["integration_checkout"]) / GATES)
@@ -964,7 +971,7 @@ def in_the_way(checkout, base, made):
     return [p for p in changed if p in local or p.startswith(folders) and os.path.lexists(Path(checkout) / p)]
 
 
-def merge_ticket(state, entry):
+def merge_ticket(state, entry, persist):
     """Merge into the integration branch; return a needs-you reason, or None when merged. The merge commit is made
     first, with the checked commit's own tree; then the checkout's files move to it, then the branch, by name and only
     from the commit it was checked against: whatever lands is what was checked, on that branch, or nothing."""
@@ -976,10 +983,13 @@ def merge_ticket(state, entry):
     made = git("commit-tree", f"{tip}^{{tree}}", "-p", base, "-p", tip, "-m", f"Merge branch '{entry['branch']}' into {target}",
                cwd=checkout)
     if made is None: return "could not make the merge commit"
+    entry["landing"] = made
+    persist()  # how the next tick knows this merge, should this one die in it
     files = lambda old, new: git("read-tree", "-m", "-u", old, new, cwd=checkout, timeout=300) is not None
     try:
         # all of it staged already: by a tick that died here, or by the person. Nothing to move, and nothing to move back.
-        staged = git("write-tree", cwd=checkout) == git("rev-parse", f"{tip}^{{tree}}", cwd=checkout)
+        merge, unlike = changed_paths(checkout, base, tip), changed_paths(checkout, "--cached", tip)
+        staged = merge is not None and unlike is not None and not set(merge) & set(unlike)
         if not staged and (paths := in_the_way(checkout, base, made)):  # moving the files back would lose them
             return f"local changes in the integration checkout are in the way: {', '.join(paths[:3])}"
         git("update-index", "-q", "--refresh", cwd=checkout, timeout=300)  # read-tree trusts the index's file times
@@ -1005,10 +1015,9 @@ def valid(state, ticket, entry):
 
 
 def landed(state, entry):
-    """The checked commit is in the integration branch already: a tick died between the merge and its ledger entry."""
-    checkout, base, tip = state["integration_checkout"], entry.get("base"), entry.get("tip")
-    return (bool(tip) and tip != base and git("rev-parse", f"refs/heads/{entry['branch']}", cwd=checkout) == tip
-            and git("merge-base", "--is-ancestor", tip, f"refs/heads/{state['integration_branch']}", cwd=checkout) is not None)
+    """The merge a tick died in is on the integration branch, whatever the worker's branch did since."""
+    return bool(entry.get("landing")) and git("merge-base", "--is-ancestor", entry["landing"],
+        f"refs/heads/{state['integration_branch']}", cwd=state["integration_checkout"]) is not None
 
 
 def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
@@ -1019,13 +1028,11 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
     review = ticket == REVIEW  # nothing to gate or merge: its findings are a file in the state dir
     reason, fixable = None if valid(state, ticket, entry) else "ledger entry failed validation", False
     persist = lambda: save(Path(state["state_dir"]) / "ledger.json", ledger)
-    if not reason and not review and not Path(entry["worktree"]).is_dir(): reason = "worktree missing"
     if not reason and not review and not landed(state, entry):
-        reason = gate_ticket(state, entry) or (hold and hold())
+        reason = (None if Path(entry["worktree"]).is_dir() else "worktree missing") or gate_ticket(state, entry, persist) or (hold and hold())
         if not reason and accepted != entry["tip"]: reason, fixable = review_ticket(state, ticket, entry)
-        if not reason:
-            persist()  # base and tip: how the next tick knows this merge, should this one die in it
-            reason = merge_ticket(state, entry)
+        reason = reason or merge_ticket(state, entry, persist)
+    for key in ("checking", "landing"): entry.pop(key, None)  # settled, one way or the other
     if fixable and not entry.get("review_rounds"):
         entry["review_rounds"] = 1
         move(entry, "ready", reason)  # the next start relaunches the worker with the findings
@@ -1037,6 +1044,8 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
         return False
     move(entry, "merged")
     persist()  # before the cleanup: an "approved" entry without its worktree could never be checked again
+    if not review and git("rev-parse", f"refs/heads/{entry['branch']}", cwd=state["integration_checkout"]) != entry["tip"]:
+        out.append(f"{ticket}: later commits on {entry['branch']} did not merge; the branch is kept")
     card(state, ticket, entry, out)  # before the worktree, and with it the Orca card, goes away
     if state.get("runner") == "ao" and not stop(entry):
         out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
@@ -1055,11 +1064,17 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
 
 def merge_approved(state, ledger, out):
     for ticket, entry in ledger.items():
-        if entry["state"] != "approved": continue
+        if entry["state"] != "approved" and not entry.get("landing"): continue
+        if entry["state"] != "approved" and not landed(state, entry):  # the person's approval died before it landed
+            del entry["landing"]
+            out.append(f"{ticket}: the last merge was interrupted; approve it again")
+            continue
         try: merge_one(state, ledger, ticket, entry, out)
         except (OSError, subprocess.SubprocessError) as error:  # one ticket never stops the tick for the others
             out.append(f"{ticket}: {error}")
-            if entry["state"] == "approved": move(entry, "needs-you", f"could not be checked: {error}")
+            if entry["state"] == "approved":
+                for key in ("checking", "landing"): entry.pop(key, None)
+                move(entry, "needs-you", f"could not be checked: {error}")
 
 
 def merge_one(state, ledger, ticket, entry, out):
@@ -1320,7 +1335,9 @@ def update_cards(state, ledger, out):
         card(state, ticket, entry, out)
 
 
-def in_flight(ledger): return any(e["state"] in ("working", "approved") for e in ledger.values())
+def in_flight(ledger):
+    """Work a tick has to look at; `landing` is left only by one that died in a merge."""
+    return any(e["state"] in ("working", "approved") or e.get("landing") for e in ledger.values())
 
 
 def wave_settled(state, ledger, ticket):
@@ -1569,17 +1586,19 @@ def gate(args):
 def report(args):
     if args.result not in ("approved", "blocked"): raise ValueError("report needs <ticket> approved|blocked")
     directory = state_dir(args.project)
+    tip = lambda entry: git("rev-parse", f"refs/heads/{entry['branch']}", cwd=args.project)
     try:
         with tick_lock(directory, wait=1.0) as (state, ledger):
             entry = ledger.get(args.ticket)
             if not entry or entry["state"] != "working": raise ValueError(f"Ticket {args.ticket} is not working")
-            file_report(entry, args.result, args.reason, args.slowed_by)
+            file_report(entry, args.result, args.reason, args.slowed_by, tip(entry))
             save(directory / "ledger.json", ledger)
     except TimeoutError:  # a tick holds the lock, maybe through a long gate: leave the report for the next one
-        if (load(directory)[1].get(args.ticket) or {}).get("state") != "working":  # also keeps the name a ticket id
+        entry = load(directory)[1].get(args.ticket) or {}
+        if entry.get("state") != "working":  # also keeps the name a ticket id
             raise ValueError(f"Ticket {args.ticket} is not working") from None
         save(report_file(directory, args.ticket),
-             {"result": args.result, "reason": args.reason, "slowed_by": args.slowed_by})
+             {"result": args.result, "reason": args.reason, "slowed_by": args.slowed_by, "tip": tip(entry)})
     spawn_tick(directory) if args.detach else tick(directory)
 
 

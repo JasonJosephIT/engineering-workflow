@@ -2074,7 +2074,7 @@ sys.exit(code)
         self.cli('install', '--feature', 'demo'); self.cli('tick')
         (self.worktree / 'chat').mkdir(); self.build('chat/work.txt'); own = self.git('rev-parse', 'HEAD', cwd=self.worktree)
         (self.project / 'billing').mkdir(); self.advance_integration('billing/other.txt')
-        self.git_that(['rev-parse', 'HEAD'], self.worktree, f"git('reset', '-q', '--hard', {own!r})"); self.armed()
+        self.git_that(['merge', '--no-edit'], self.worktree, f"git('reset', '-q', '--hard', {own!r})", after=True); self.armed()
         self.approve()
         self.assertFalse((self.base / 'armed').exists())
         self.assertEqual(self.ledger()['01']['reason'], 'the ticket branch moved while it was being checked')
@@ -2091,6 +2091,52 @@ sys.exit(code)
         self.assertEqual((self.ledger()['01']['state'], self.git('rev-parse', 'build/demo')), ('merged', merged))
         self.assertEqual(len(self.review_log.read_text().splitlines()), 1)
         self.assertFalse(self.worktree.exists())
+
+    def test_a_commit_made_during_a_gate_that_died_never_merges_without_the_person(self):
+        self.gate_script(f'case "$PWD" in *worktrees*) [ -f late.txt ] || {{ echo x > late.txt; git add late.txt; git commit -qm late; touch "{self.base}/armed"; }};; esac')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+        self.git_that(['rev-parse', 'HEAD'], self.worktree, 'crash()')  # the first thing the factory asks after the gate
+        self.approve(ok=False)
+        self.assertEqual(self.ledger()['01']['state'], 'approved')
+        self.cli('tick')
+        entry = self.ledger()['01']
+        self.assertEqual((entry['state'], entry['reason']), ('needs-you', 'the ticket branch moved while it was being checked'))
+        self.assertFalse((self.project / 'late.txt').exists())
+        self.cli('approve', '01')
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def test_a_commit_made_after_the_report_waits_for_the_person(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+        self.git('checkout', '-q', 'main'); self.approve(ok=False)  # reported, and not checked yet
+        self.build('late.txt'); self.git('checkout', '-q', 'build/demo'); self.cli('tick')
+        self.assertEqual(self.ledger()['01']['reason'], 'the ticket branch moved while it was being checked')
+
+    def test_later_work_after_a_merge_that_died_is_kept_and_not_merged(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+        self.git_that(['update-ref'], self.project, 'crash()', after=True); self.armed()
+        self.approve(ok=False); merged = self.git('rev-parse', 'build/demo')
+        self.build('late.txt'); out = self.cli('tick').stdout
+        self.assertEqual((self.ledger()['01']['state'], self.git('rev-parse', 'build/demo')), ('merged', merged))
+        self.assertIn('later commits on factory/demo-01 did not merge', out)
+        self.assertEqual(self.git('show', 'factory/demo-01:late.txt'), 'built')
+
+    def test_an_approval_whose_merge_died_is_finished_by_the_next_tick(self):
+        path = self.project / '.scratch' / 'demo' / 'issues' / '01-thing.md'
+        path.write_text(TICKET.replace('**Blast radius:** low', '**Blast radius:** high')); self.git('commit', '-qam', 'high')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        self.git_that(['update-ref'], self.project, 'crash()', after=True); self.armed()
+        self.cli('approve', '01', ok=False)
+        self.assertEqual(self.ledger()['01']['state'], 'needs-you')
+        self.cli('precheck'); self.cli('tick')
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def test_a_merge_that_died_before_it_landed_is_finished_beside_other_staged_work(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+        (self.project / 'personal.txt').write_text('mine\n'); self.git('add', 'personal.txt')
+        self.git_that(['read-tree'], self.project, 'crash()', after=True); self.armed()
+        self.approve(ok=False); self.cli('tick')
+        self.assertEqual((self.ledger()['01']['state'], self.git('status', '--porcelain')), ('merged', 'A  personal.txt'))
+        self.assertEqual(self.git('ls-tree', '--name-only', 'build/demo', 'personal.txt'), '')
 
     def test_a_crash_during_the_cleanup_of_a_merged_ticket_does_not_stall_the_factory(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
