@@ -1012,7 +1012,10 @@ def merge_ticket(state, entry, persist):
                                cwd=checkout) is not None
         # not landed, or someone switched the checkout meanwhile: these files are not its branch's
         if ready and not (landed and git("branch", "--show-current", cwd=checkout) == target): files(made, base)
-    except subprocess.TimeoutExpired: return "merge timed out"
+    except subprocess.TimeoutExpired:
+        if merge_landed(state, entry): return None
+        if entry.get("landing"): undo_landing(state, entry)
+        return "merge timed out"
     if landed: return None
     return f"{target} moved during the gate" if ready else "merge conflict"
 
@@ -1028,7 +1031,7 @@ def valid(state, ticket, entry):
     return worktree == Path(new_entry(state, ticket, "", "")["worktree"]).resolve()
 
 
-def landed(state, entry):
+def merge_landed(state, entry):
     """The merge a tick died in is on the integration branch, whatever the worker's branch did since."""
     return bool(entry.get("landing")) and git("merge-base", "--is-ancestor", entry["landing"],
         f"refs/heads/{state['integration_branch']}", cwd=state["integration_checkout"]) is not None
@@ -1052,7 +1055,7 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
     review = ticket == REVIEW  # nothing to gate or merge: its findings are a file in the state dir
     reason, fixable = None if valid(state, ticket, entry) else "ledger entry failed validation", False
     persist = lambda: save(Path(state["state_dir"]) / "ledger.json", ledger)
-    if not reason and not review and not landed(state, entry):
+    if not reason and not review and not merge_landed(state, entry):
         if entry.get("landing"): undo_landing(state, entry)
         reason = (None if Path(entry["worktree"]).is_dir() else "worktree missing") or gate_ticket(state, entry, persist) or (hold and hold())
         if not reason and accepted != entry["tip"]: reason, fixable = review_ticket(state, ticket, entry)
@@ -1091,7 +1094,7 @@ def merge_approved(state, ledger, out):
     for ticket, entry in ledger.items():
         if entry["state"] != "approved" and not entry.get("landing"): continue
         try:
-            if entry["state"] == "approved" or landed(state, entry): merge_one(state, ledger, ticket, entry, out)
+            if entry["state"] == "approved" or merge_landed(state, entry): merge_one(state, ledger, ticket, entry, out)
             else:  # the person's approval died before it landed
                 undo_landing(state, entry)
                 entry.pop("checking", None)

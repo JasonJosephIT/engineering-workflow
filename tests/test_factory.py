@@ -2158,6 +2158,14 @@ sys.exit(code)
         self.cli('approve', '01')
         self.assertEqual(self.ledger()['01']['state'], 'merged')
 
+    def test_a_merge_that_takes_too_long_leaves_no_files_behind(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+        self.git_that(['update-ref'], self.project, "__import__('time').sleep(60)"); self.armed()
+        self.approve()  # the factory gives git 20 seconds here
+        self.assertEqual((self.ledger()['01']['reason'], self.git('status', '--porcelain')), ('merge timed out', ''))
+        self.cli('approve', '01')
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
     def test_a_merge_that_died_before_it_landed_is_finished_beside_other_staged_work(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
         (self.project / 'personal.txt').write_text('mine\n'); self.git('add', 'personal.txt')
