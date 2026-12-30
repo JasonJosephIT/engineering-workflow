@@ -340,8 +340,14 @@ def ping(state, message, out):
         out.append(f"ping not sent: {error}")
 
 
-def stop(entry):
-    """Stop the entry's worker; False when Orca cannot confirm it stopped."""
+def stop(entry, out):
+    """Stop the entry's worker; False when that cannot be confirmed. Commits on no branch are saved first, because AO
+    drops a clean worktree when its session ends; a worker whose commits cannot be saved is left running."""
+    try: keep_loose_commits(entry, out)
+    except ValueError as error:
+        out.append(str(error))
+        return False
+    except (OSError, subprocess.SubprocessError): return False
     try: return not entry["worker_handle"] or stop_worker(entry["worker_handle"])
     except (ValueError, OSError, subprocess.SubprocessError): return False  # what the adapter can raise
 
@@ -800,6 +806,7 @@ def current_climb(state):
 def climb_baseline(state, entry):
     """Before a climb's worker starts: check the factory can score it at the integration tip. A needs-you reason
     when the climb file or its command cannot; a requeue then tries again at the new tip."""
+    if git("branch", "--show-current", cwd=entry["worktree"]) != entry["branch"]: return f"worktree is not on {entry['branch']}"
     if "baseline" in entry: return None  # checked when this climb first started
     try:
         command = current_climb(state)[0]
@@ -807,7 +814,6 @@ def climb_baseline(state, entry):
         own, tip = (git("rev-parse", f"refs/heads/{b}", cwd=entry["worktree"]) for b in (entry["branch"], state["integration_branch"]))
         if own != tip and git("merge-base", "--is-ancestor", own, tip, cwd=entry["worktree"]) is not None:
             move_branch(entry["worktree"], entry["branch"], own, tip)
-        if git("branch", "--show-current", cwd=entry["worktree"]) != entry["branch"]: return f"worktree is not on {entry['branch']}"
     except (ValueError, subprocess.TimeoutExpired) as error:
         return str(error)
     score = measure(state, command, state["integration_branch"])
@@ -1066,29 +1072,27 @@ def undo_landing(state, entry):
         swap_files(checkout, made, base)
 
 
-def keep_loose_commits(worktree, branch):
-    """A branch for commits on a detached HEAD, which would be lost with the worktree or a checkout; its name, or None
-    when there are none. ValueError when it cannot be made: then nothing may be removed."""
+def keep_loose_commits(entry, out):
+    """Make a branch for commits on a detached HEAD, which would be lost with the worktree or a checkout. ValueError when
+    it cannot be made: then nothing may be removed."""
+    worktree, branch = entry.get("worktree"), entry.get("branch")
+    if not worktree or not Path(worktree).is_dir(): return
     head = git("rev-parse", "HEAD", cwd=worktree)
     if not head or git("branch", "--show-current", cwd=worktree) or git("for-each-ref", "--contains", head, "refs/heads", cwd=worktree):
-        return None
+        return
     name = f"{branch}-left-{head[:10]}"
     git("branch", name, head, cwd=worktree)
     if git("rev-parse", f"refs/heads/{name}", cwd=worktree) != head: raise ValueError(f"could not save the commits on no branch as {name}")
-    return name
+    out.append(f"commits of {branch} that were on no branch are kept on {name}")
 
 
 def clean_up(state, ticket, entry, out):
     """Stop a merged ticket's worker and remove its worktree, but never the only copy of work: commits on no branch get
     one, the last look comes after the worker has stopped, and what is not safe to remove stays and is named."""
     review, checkout, tree = ticket == REVIEW, state["integration_checkout"], Path(entry["worktree"])
-    def save_loose():
-        kept = tree.is_dir() and keep_loose_commits(tree, entry["branch"])
-        if kept: out.append(f"{ticket}: commits that were on no branch are kept on {kept}")
     try:
-        save_loose()  # AO drops a clean worktree when its session ends
-        if not stop(entry): raise ValueError(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
-        save_loose()
+        if not stop(entry, out): raise ValueError(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        keep_loose_commits(entry, out)  # made while it was being stopped
         # a review's own branch is throwaway; anything its worktree holds on another branch is not
         force = review and tree.is_dir() and git("branch", "--show-current", cwd=tree) == entry["branch"]
         # without --force git keeps a worktree with changes: work a worker left after its report
@@ -1175,7 +1179,7 @@ def worker_brief(state, ticket, worktree, findings=None):
             + (f" An independent review refused your last commit: fix what {findings} lists, nothing else." if findings else ""))
 
 
-def review_brief(state, entry):
+def review_brief(state, entry, out):
     """The reviewer's prompt, pinned to the commit its worktree is at: the next feature may merge on top meanwhile."""
     worktree = entry["worktree"]
     branch, on = entry["branch"], lambda: git("branch", "--show-current", cwd=worktree)
@@ -1183,7 +1187,7 @@ def review_brief(state, entry):
         if on() != branch:  # what it holds of another branch is not throwaway
             if git("status", "--porcelain", cwd=worktree) != "":
                 raise ValueError(f"{worktree} is not on {branch} and has changes; commit or discard them, then requeue")
-            keep_loose_commits(worktree, branch)
+            keep_loose_commits(entry, out)
             git("checkout", "-q", branch, cwd=worktree, timeout=300)
         own, tip = (git("rev-parse", f"refs/heads/{name}", cwd=worktree) for name in (branch, state["integration_branch"]))
         ready = (on() == branch and tip and git("read-tree", "--reset", "-u", tip, cwd=worktree, timeout=300) is not None
@@ -1240,7 +1244,7 @@ def claim(state, ledger, ticket):
 
 def refuse(state, ticket, entry, reason, out):
     """Stop a worker Orca runs in bypass (or cannot show us), park its ticket and pause the factory."""
-    stopped = stop(entry)
+    stopped = stop(entry, out)
     move(entry, "needs-you", reason)
     state["mode"] = "paused"
     out.append(f"{ticket} needs you: {reason}; factory paused")
@@ -1257,7 +1261,7 @@ def launch(state, entry, ticket, out, started=None):
             move(entry, "needs-you", reason)
             out.append(f"{ticket['id']} needs you: {reason}")
             return
-        brief = review_brief(state, entry) if ticket["id"] == REVIEW else worker_brief(state, ticket, entry["worktree"],
+        brief = review_brief(state, entry, out) if ticket["id"] == REVIEW else worker_brief(state, ticket, entry["worktree"],
                                                                                               entry.get("findings"))
         if ao_runner: ao_send(entry["worker_handle"], brief)
         else: entry["worker_handle"] = launch_worker(entry["worktree"], brief)
@@ -1407,7 +1411,7 @@ def enforce_caps(state, ledger, out):
         if not verdict:
             continue
         new, reason = verdict
-        if not stop(entry): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        if not stop(entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
         move(entry, new, reason)
         out.append(f"{ticket} {new}: {reason}; {entry['branch']} and its worktree are kept")
 
@@ -1581,7 +1585,7 @@ def install(args):
         state["relay_handle"] = ensure_relay(state)
     try: state["automation_id"] = register_heartbeat(state)
     except ValueError:
-        if state.get("relay_spawned"): stop({"worker_handle": state["relay_handle"]})
+        if state.get("relay_spawned"): stop({"worker_handle": state["relay_handle"]}, [])
         raise
     save(directory / "state.json", state)
     print(f"Factory installed for {args.feature} on {branch} ({state['mode']})")
@@ -1598,14 +1602,15 @@ def uninstall(args):
             if state["automation_id"]: remove_heartbeat(state["automation_id"])
         except ValueError as error:
             out.append(f"heartbeat not removed ({error}); uninstalling anyway")
-        if state.get("relay_spawned") and not stop({"worker_handle": state["relay_handle"]}):
+        if state.get("relay_spawned") and not stop({"worker_handle": state["relay_handle"]}, out):
             out.append(f"relay {state['relay_handle']} did not stop; {close_hint(state['relay_handle'])}")
         for review in [*state.get("past_reviews", []), state.get("final_review_handle")]:
-            if is_ao(review) and not stop({"worker_handle": review}):
+            if is_ao(review) and not stop({"worker_handle": review}, out):
                 out.append(f"final review {review} did not stop; {close_hint(review)}")
         if state.get("runner") == "ao":
             for feature in [*state.get("done_features", []), state["feature"]]:
-                git("branch", "-D", f"factory/{feature}-final-review", cwd=state["integration_checkout"])
+                # an older version's review branch; -d, so one with work of its own stays
+                git("branch", "-d", f"factory/{feature}-final-review", cwd=state["integration_checkout"])
         kept = directory / f"ledger-{state['feature']}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}.json"
         save(kept, ledger)  # a new install starts with an empty ledger
         (directory / "ledger.json").unlink(missing_ok=True)
@@ -1806,7 +1811,7 @@ def stop_all(ledger, out, reason):
     for ticket, entry in ledger.items():
         if entry["state"] != "working":
             continue
-        if not stop(entry): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        if not stop(entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
         move(entry, "interrupted", reason)
         out.append(f"interrupted {ticket}; {entry['branch']} and its worktree are kept")
 

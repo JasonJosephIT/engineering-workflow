@@ -28,7 +28,7 @@
   },
   "files": {
     "LICENSE": "1ff535e3e56012b4b3af3a3418968032d4da65977fe302952019e33c5304a7cd",
-    "README.md": "537c21908775498b93b19917ff0908e457df5119403bcd81eebef0dd07095692",
+    "README.md": "3de4fc44e60b634a3cc3a35dfb94e9c85419551fe21f541d031439cf67523aa8",
     "SOURCES.md": "47b8a42d7607f50a0f14b2d28be7605d30fab685173267ba0042cdcc7e103a40",
     "VERSION": "795d6bc79574d2aec03ad9cfec404bb95083c9dd210e6521e0d4199772d28d44",
     "adapters/agy.md": "84fd4338350bb3eb6dedd3de0111c583f43cecf88423079d0bd93d43156f88db",
@@ -37,7 +37,7 @@
     "adapters/gemini.md": "5637fc45d4edf79e4e1fc05e5ec22d18b6c28b4683423aa0efc860555ac14b49",
     "core/REVIEW_CONTRACT.md": "298ba415ea78f5d8e9ce0ee3e4ce26b2f17cddc1e6f07b6d2d5384e22e2cec47",
     "core/WORKFLOW.md": "c5c40aa8dc0f4745ebe95691eed08dc65d9a710f99f2b03968604c8c4a26812a",
-    "factory.py": "e3dc2c57e5ab79c49b2474503c1f8efc62189f1520a66d653c97ea64e9b3798a",
+    "factory.py": "9f7e909064085aeae2da1915e49ce7126389f6dd50c86429200069ff1afd9da1",
     "graphmap.py": "f6d30da123e11f00fd795e88f04779a1a055ab3f7c12f6488225902db720f8ba",
     "reviews.py": "a462e3fab30bed27ccd4a6ee518789829093dddff4d86116d568609c826a125b",
     "skills/autopilot/SKILL.md": "34a5603fe1cf52867e4bf25e6f1fbe98281ae4d63185579464eeef167cd422c4",

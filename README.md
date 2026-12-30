@@ -182,6 +182,9 @@ remark)`); a ticket whose line says anything else never starts and waits for you
   second refusal waits for you. `factory approve` accepts the findings of that commit only. A high-radius ticket is
   reviewed after you approve it.
 
+After a merge the ticket's worktree goes, with the files that git ignores in it. Uncommitted work keeps the worktree, and
+commits on no branch get one named `factory/FEATURE-NN-left-COMMIT`.
+
 **Climb, then the next feature.** A feature may commit `.scratch/<feature>/climb.md`
 with `**Status:** ready-for-agent` (approved with the tickets), a `**Blast radius:**`
 line, and the goal: metric command, target, guardrails and round budget. Once every

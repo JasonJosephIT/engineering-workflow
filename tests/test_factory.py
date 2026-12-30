@@ -92,7 +92,7 @@ class FactoryTests(unittest.TestCase):
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'workflow.py'), 'factory', action,
                                  *args, '--project', str(project or self.project)],
                                 text=True, capture_output=True, env=env or self.env)
-        self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        if ok is not None: self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result
 
     def orca_calls(self):
@@ -2185,6 +2185,12 @@ sys.exit(code)
         self.cli('requeue', 'climb'); self.cli('tick')
         entry = self.ledger()['climb']
         self.assertEqual((entry['state'], entry['reason']), ('needs-you', 'worktree is not on factory/demo-climb'))
+        tree = self.state_dir / 'worktrees' / 'demo-climb'
+        self.git('checkout', '-q', 'factory/demo-climb', cwd=tree); self.cli('requeue', 'climb'); self.cli('tick')
+        self.assertEqual(self.ledger()['climb']['state'], 'working')  # and now it has a baseline
+        self.cli('report', 'climb', 'blocked', '--reason', 'x', project=tree); self.git('checkout', '-q', 'main', cwd=tree)
+        self.cli('requeue', 'climb'); self.cli('tick')
+        self.assertEqual(self.ledger()['climb']['reason'], 'worktree is not on factory/demo-climb')
 
     def test_work_in_a_review_worktree_that_left_its_branch_is_kept(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
@@ -2675,6 +2681,30 @@ class AoRunnerTests(unittest.TestCase):
     def test_ao_heartbeat_backend_rejects_an_unknown_setting(self):
         self.env['EW_FACTORY_HEARTBEAT'] = 'cron'
         self.assertIn('EW_FACTORY_HEARTBEAT must be launchd or systemd', self.install_ao(ok=False).stderr)
+
+    def test_ao_commits_on_no_branch_are_kept_however_the_worker_is_stopped(self):
+        for number, way in (('01', 'caps'), ('02', 'pause'), ('03', 'uninstall')):
+            with self.subTest(way):
+                if way == 'caps': self.install_ao()
+                else:
+                    path = self.project / '.scratch' / 'demo' / 'issues' / f'{number}-more.md'; path.write_text(TICKET)
+                    self.git('add', '-A'); self.git('commit', '-qm', number); self.cli('resume', ok=None)
+                self.cli('tick'); tree = self.ticket_tree(number)
+                self.git('switch', '-q', '--detach', cwd=tree); (tree / 'late.txt').write_text(way)
+                self.git('add', '-A', cwd=tree); self.git('commit', '-qm', way, cwd=tree)
+                if way == 'caps':
+                    state = self.state(); state['max_minutes'] = 0; (self.state_dir / 'state.json').write_text(json.dumps(state))
+                    out = self.cli('tick').stdout
+                    state['max_minutes'] = 90; (self.state_dir / 'state.json').write_text(json.dumps(state))
+                else: out = self.cli(*(('pause', '--now') if way == 'pause' else ('uninstall',))).stdout
+                kept = self.git('for-each-ref', '--format=%(refname:short)', f'refs/heads/factory/demo-{number}-left-*')
+                self.assertEqual(self.git('show', f'{kept}:late.txt'), way); self.assertIn(kept, out)
+
+    def test_ao_uninstall_leaves_a_branch_with_work_of_its_own(self):
+        self.install_ao()
+        self.git('checkout', '-qb', 'factory/demo-final-review'); self.git('commit', '-q', '--allow-empty', '-m', 'mine')
+        self.git('checkout', '-q', 'build/demo'); self.cli('uninstall')
+        self.assertEqual(self.git('log', '-1', '--format=%s', 'factory/demo-final-review'), 'mine')
 
     def test_ao_uninstall_boots_out_the_heartbeat_and_kills_its_own_relay(self):
         self.install_ao(); self.cli('tick'); self.cli('uninstall')
