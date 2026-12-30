@@ -2915,9 +2915,8 @@ class AoRunnerTests(unittest.TestCase):
         self.assertEqual(self.git('log', '-1', '--format=%s', 'factory/demo-final-review'), 'mine')
 
     def test_ao_uninstall_boots_out_the_heartbeat_and_kills_its_own_relay(self):
-        self.install_ao(); self.cli('tick'); self.cli('uninstall')
+        self.install_ao(); self.cli('tick'); label = self.state()['automation_id']; self.cli('uninstall')
         self.assertNotIn(['session', 'kill', 'demo-3'], self.ao_calls())  # no final review was started
-        label = 'com.engineering-workflow.factory.demo.demo'
         calls = [json.loads(l) for l in (self.ao_dir / f"{'schtasks' if WINDOWS else 'launchctl'}.jsonl").read_text().splitlines()]
         self.assertEqual(calls[-1], ['/Delete', '/TN', label, '/F'] if WINDOWS else ['bootout', f'gui/{os.getuid()}/{label}'])
         self.assertFalse((self.home / 'Library' / 'LaunchAgents' / f'{label}.plist').exists())

@@ -63,6 +63,7 @@ class WindowsTests(unittest.TestCase):
         away = self.base / 'away'; (away / 'empty').mkdir(parents=True)
         tree = self.base / 'tree'; (tree / 'deep').mkdir(parents=True); _winapi.CreateJunction(str(away), str(tree / 'deep' / 'link'))
         self.assertFalse(factory.drop_empty(tree))
+        self.assertFalse(factory.drop_empty(tree / 'deep' / 'link'))  # nor when the tree itself is one
         self.assertTrue((away / 'empty').is_dir() and (tree / 'deep' / 'link').is_dir())
 
     def test_output_in_any_encoding_is_read(self):

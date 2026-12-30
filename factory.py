@@ -1168,6 +1168,7 @@ def drop_empty(path):
         except FileNotFoundError: return False
     for _ in range(20):
         found = []
+        if link(path): return False
         for folder, folders, files in os.walk(path):
             if files or any(link(os.path.join(folder, name)) for name in folders): return False
             found.append(folder)
