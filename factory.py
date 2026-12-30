@@ -495,7 +495,7 @@ def blockers(path, fields):
     whole = path.read_text(encoding="utf-8")
     # the label: in bold or a heading, or before a colon, the end of its line or a ticket number; not in a sentence
     text, lines = fields.get("Blocked by"), list(re.finditer(
-        r"(?im)^[\W_]*?(?:(?:#[ \t]*|[*_`])blocked by\b|blocked by(?:[\W_]*?(?::|$)|[^\w\n]+T?\d{2,4}\b))", whole))
+        r"(?im)^[\W_]*?(?:(?:#[ \t]*|[*_`])blocked[ \t_-]+by\b|blocked[ \t_-]+by(?:[\W_]*?(?::|$)|[^\w\n]+T?\d{2,4}\b))", whole))
     if text is None: return None if lines else []  # a heading, a list under the line or another spelling
     if len(lines) != 1: return None  # only the first line would count
     below = "".join(whole[lines[0].end():].split("\n", 1)[1:])
@@ -523,7 +523,7 @@ def tickets(checkout, feature):
     return sorted(found, key=lambda t: (int(t["id"]), t["path"].name))
 
 
-def unreadable(ticket): return f"cannot read Blocked by: {ticket['blocked_text']} (wants one line: none, or numbers split by commas)"
+def unreadable(ticket): return f"cannot read Blocked by: {ticket['blocked_text']} (wants one line: none, or numbers split by commas; no other line may start with blocked by NN)"
 
 
 def check_plan(checkout, feature):
@@ -1042,16 +1042,18 @@ def integration_checkout(state):
     return checkout
 
 
-def in_the_way(checkout, base, made):
+def in_the_way(checkout, base, made, kinds="12u?!"):
     """The merge's files that have local changes (staged or not) or an untracked or ignored file in their place in the
-    checkout: one of that name, a folder with files where a file goes, or a file where a folder goes."""
+    checkout: one of that name, a folder with files where a file goes, or a file where a folder goes.
+    `kinds`: the rows of git status that count; "?!" for untracked and ignored files only."""
     changed = changed_paths(checkout, base, made)
     rows = git("status", SUBMODULES, "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal", "--ignored",
                cwd=checkout, timeout=300)
     if changed is None or rows is None: return ["git could not list them"]
     # "? path", "! path", or fields and then the path; a folder of untracked files is one row that ends in /
     # in lower case: macOS and Windows ignore it
-    local = {(row[2:] if row[0] in "?!" else row.split(" ", 10 if row[0] == "u" else 8)[-1]).lower() for row in rows.split("\0") if row}
+    local = {(row[2:] if row[0] in "?!" else row.split(" ", 10 if row[0] == "u" else 8)[-1]).lower()
+             for row in rows.split("\0") if row and row[0] in kinds}
 
     def taken(path):
         name, above = path.lower(), [parent.as_posix() for parent in PurePosixPath(path).parents][:-1]
@@ -1107,11 +1109,12 @@ def merge_landed(state, entry):
 
 def undo_landing(state, entry):
     """Forget a merge that died before its branch moved, and take back the files it had staged: the merge started only
-    because nobody had changes there. Left alone when the branch or the checkout has moved on, or the files differ."""
+    because nobody had changes there. Left alone, for the next merge to name, when the branch or the checkout has moved on,
+    the files differ, or files that git does not track are there now."""
     checkout, target, base, made = state["integration_checkout"], state["integration_branch"], entry["base"], entry.pop("landing")
     merge, unlike = changed_paths(checkout, base, made), changed_paths(checkout, "--cached", made)
     if (merge and unlike is not None and not set(merge) & set(unlike) and git("branch", "--show-current", cwd=checkout) == target
-            and git("rev-parse", f"refs/heads/{target}", cwd=checkout) == base):
+            and git("rev-parse", f"refs/heads/{target}", cwd=checkout) == base and not in_the_way(checkout, base, made, "?!")):
         swap_files(checkout, made, base)
 
 

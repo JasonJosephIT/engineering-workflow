@@ -1858,7 +1858,8 @@ class FactoryTests(unittest.TestCase):
                       '**Blocked by:** none,\nand 01\n', '**Blocked by:** 01\n\n- 01: the first\n',
                       '**Blocked by:** 01\n#01\n', '**Blocked by:** 01\n\n- [ ] 01\n', '**Blocked by:** 01\n\n1. 01 first\n',
                       '**Blocked by:** 01\n\n* `01`\n', '**Blocked by:** none\n\n01, 01\n', '**Blocked by** 01\n',
-                      '## Blocked by 01\n', '**Blocked by** the first one\n', 'Blocked by 01\n', '- blocked by #01\n'):
+                      '## Blocked by 01\n', '**Blocked by** the first one\n', 'Blocked by 01\n', '- blocked by #01\n',
+                      '**Blocked  by:** 01\n', 'Blocked-by: 01\n'):
             with self.subTest(block):
                 path.write_text(TICKET.replace('**Blocked by:** None (can start immediately)\n', block))
                 self.assertIn('PROBLEM 02: cannot read Blocked by', self.cli('plan', 'demo', ok=False).stdout)
@@ -2076,6 +2077,20 @@ sys.exit(code)
                 self.assertEqual((entry['state'], entry['reason']),
                                  ('needs-you', f'local changes in the integration checkout are in the way: {theirs}'))
                 self.assertEqual((self.project / mine).read_text(), 'mine'); (self.project / mine).unlink()
+
+    def test_ignored_files_made_after_a_crash_in_a_merge_are_kept(self):
+        (self.project / '.gitignore').write_text('tmp/\nold\n'); (self.project / 'tmp').write_text('x'); (self.project / 'old').write_text('x')
+        self.git('add', '-A'); self.git('add', '-f', 'old'); self.git('commit', '-qm', 'old files')
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        self.git('rm', '-q', 'tmp', 'old', cwd=self.worktree); self.git('commit', '-qm', 'drop', cwd=self.worktree)
+        self.git_that(['read-tree'], self.project, 'crash()', after=True); self.armed()
+        self.approve(ok=None); self.assertFalse((self.base / 'armed').exists())
+        (self.project / 'tmp').mkdir(); (self.project / 'tmp' / 'notes').write_text('mine'); (self.project / 'old').write_text('mine')
+        self.cli('tick')
+        self.assertEqual([(self.project / name).read_text() for name in ('tmp/notes', 'old')], ['mine', 'mine'])
+        entry = self.ledger()['01']
+        self.assertEqual((entry['state'], entry['reason']),
+                         ('needs-you', 'local changes in the integration checkout are in the way: old, tmp'))
 
     def submodule(self, cwd, commit):
         self.git('update-index', '--add', '--cacheinfo', f'160000,{commit * 40},vendor', cwd=cwd)
