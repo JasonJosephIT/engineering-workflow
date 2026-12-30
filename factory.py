@@ -112,7 +112,8 @@ def worker_alive(handle):
 
 def stop_worker(handle):
     if is_ao(handle):
-        ao("session", "kill", handle[3:], reply=False, timeout=300)  # the real one takes a minute
+        try: ao("session", "kill", handle[3:], reply=False, timeout=300)  # the real one takes a minute
+        except ValueError: pass  # one that has already ended cannot be killed; whether it lives is what counts
         return not worker_alive(handle)
     orca("terminal", "close", "--terminal", handle, check=False)  # reports ok:false even when it worked
     return not worker_alive(handle)
@@ -303,12 +304,14 @@ def relay(state, message):
     ao_send(state["relay_handle"], message)
 
 
-def ao_attach(state, entry, ticket):
+def ao_attach(state, entry, ticket, out):
     """Give the entry a live AO session in a worktree on its claim branch, and mark that worktree.
     Reuses a live session, restores a dead one, spawns one when it has none; ValueError when it cannot."""
     handle = entry.get("worker_handle")
     if is_ao(handle):
-        if not ao_alive(handle): ao("session", "restore", handle[3:], reply=False)
+        if not ao_alive(handle):
+            settle(state, entry, out)
+            ao("session", "restore", handle[3:], reply=False)
     else:
         entry["worker_handle"] = ao_spawn(state, f"factory {state['feature']} {ticket}", entry["branch"])
     worktree = branch_worktree(state["integration_checkout"], entry["branch"])
@@ -343,31 +346,38 @@ def ping(state, message, out):
 LOCK_REASON = "factory: stopping its worker"
 
 
-def stop(entry, out):
-    """Stop the entry's worker; False when that cannot be confirmed. Its commits on no branch are saved before (when they
-    cannot be, it is left running) and once more after. AO deletes a clean worktree when its session ends, a locked one
-    too, but git keeps the record of a locked one, with its last commit."""
-    path, repo = entry.get("worktree"), None
+def stop(state, entry, out):
+    """Stop the entry's worker; False when that cannot be confirmed. AO deletes a clean worktree when its session ends, a
+    locked one too, but git keeps the record of a locked one, with its last commit. So: save the commits on no branch,
+    lock, stop, settle. A worker whose worktree cannot be locked is left running; the lock stays until it has stopped."""
+    path, repo = entry.get("worktree"), state["integration_checkout"]
     try:
-        if path and Path(path).is_dir():
-            repo = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path)
+        if path:
             keep_loose_commits(repo, path, entry["branch"], out)
-            git("worktree", "lock", "--reason", LOCK_REASON, str(path), cwd=repo)
+            git("worktree", "lock", "--reason", LOCK_REASON, str(path), cwd=repo)  # fails when it is locked already
+            record = worktree_record(repo, path)
+            if "locked" not in record and (record or Path(path).exists()): raise ValueError(f"could not lock {path}")
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         out.append(str(error))
         return False
-    try: stopped = not entry["worker_handle"] or stop_worker(entry["worker_handle"])
-    except (ValueError, OSError, subprocess.SubprocessError): stopped = False  # what the adapter can raise
-    if repo:
-        try:
-            keep_loose_commits(repo, path, entry["branch"], out)
-            if worktree_record(repo, path).get("locked") == LOCK_REASON: git("worktree", "unlock", str(path), cwd=repo)
-            if not Path(path).exists(): git("worktree", "remove", "--force", str(path), cwd=repo)  # the record AO left
-        except ValueError as error:  # the lock stays, and with it the commit
-            out.append(f"{error}; git still has it: git worktree list")
-            stopped = False
-        except (OSError, subprocess.SubprocessError): stopped = False
-    return stopped
+    try:
+        if entry["worker_handle"] and not stop_worker(entry["worker_handle"]): return False
+    except (ValueError, OSError, subprocess.SubprocessError): return False  # what the adapter can raise
+    try:
+        if path: settle(state, entry, out)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:  # the lock stays, and with it the commit
+        out.append(f"{error}; git still has it: git worktree list")
+        return False
+    return True
+
+
+def settle(state, entry, out):
+    """After its worker has stopped: save the commits on no branch, take the factory's lock off, and drop the record of a
+    folder that AO deleted, so that AO can make it again. Also for a stop that a dying tick left half done."""
+    path, repo = entry["worktree"], state["integration_checkout"]
+    keep_loose_commits(repo, path, entry["branch"], out)
+    if worktree_record(repo, path).get("locked") == LOCK_REASON: git("worktree", "unlock", str(path), cwd=repo)
+    if not Path(path).exists(): git("worktree", "remove", "--force", str(path), cwd=repo)
 
 
 def bypass_problem(handle):
@@ -1091,8 +1101,11 @@ def undo_landing(state, entry):
 
 
 def worktree_record(repo, path):
-    """What git has on file for the worktree at `path`: HEAD, branch or detached, locked; {} when there is none."""
-    for block in (git("worktree", "list", "--porcelain", cwd=repo) or "").split("\n\n"):
+    """What git has on file for the worktree at `path`: HEAD, branch or detached, locked; {} when there is none.
+    ValueError when git cannot say."""
+    listed = git("worktree", "list", "--porcelain", cwd=repo)
+    if listed is None: raise ValueError("git could not list the worktrees")
+    for block in listed.split("\n\n"):
         record = dict((line.split(" ", 1) + [""])[:2] for line in block.splitlines())
         if record.get("worktree") and Path(record["worktree"]).resolve() == Path(path).resolve(): return record
     return {}
@@ -1115,7 +1128,7 @@ def clean_up(state, ticket, entry, out):
     one (in stop), force is decided after the worker has stopped, and what is not safe to remove stays and is named."""
     review, checkout, tree = ticket == REVIEW, state["integration_checkout"], Path(entry["worktree"])
     try:
-        if not stop(entry, out): raise ValueError(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        if not stop(state, entry, out): raise ValueError(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
         # a review's own branch is throwaway; anything its worktree holds on another branch is not
         force = review and tree.is_dir() and git("branch", "--show-current", cwd=tree) == entry["branch"]
         # without --force git keeps a worktree with changes: work a worker left after its report
@@ -1267,7 +1280,7 @@ def claim(state, ledger, ticket):
 
 def refuse(state, ticket, entry, reason, out):
     """Stop a worker Orca runs in bypass (or cannot show us), park its ticket and pause the factory."""
-    stopped = stop(entry, out)
+    stopped = stop(state, entry, out)
     move(entry, "needs-you", reason)
     state["mode"] = "paused"
     out.append(f"{ticket} needs you: {reason}; factory paused")
@@ -1278,7 +1291,7 @@ def launch(state, entry, ticket, out, started=None):
     """Launch the worker; park the ticket on launch failure or an unallowed bypass launch."""
     try:
         ao_runner = state.get("runner") == "ao"
-        if ao_runner: ao_attach(state, entry, ticket["id"])  # AO makes the worktree; its session waits for the brief
+        if ao_runner: ao_attach(state, entry, ticket["id"], out)  # AO makes the worktree; its session waits for the brief
         reason = climb_baseline(state, entry) if ticket["id"] == CLIMB else None
         if reason:
             move(entry, "needs-you", reason)
@@ -1310,11 +1323,11 @@ def relaunch(state, entry, ticket, out):
         if state.get("runner") != "ao": add_worktree(state, entry, ticket["id"])
         del entry["leftover"]
     try:
-        if state.get("runner") == "ao": ao_attach(state, entry, ticket["id"])  # restore its session, or a new one
+        if state.get("runner") == "ao": ao_attach(state, entry, ticket["id"], out)  # restore its session, or a new one
         counters(entry["worktree"], reset=True)
-    except (OSError, ValueError):  # nothing to relaunch into
+    except (OSError, ValueError) as error:  # nothing to relaunch into
         move(entry, "needs-you", "worktree missing")
-        out.append(f"{ticket['id']} needs you: worktree missing")
+        out.append(f"{ticket['id']} needs you: worktree missing ({error})")
         return False
     entry.update(started_at=now(), turns=0, queue_wait_seconds=0, reported=None)  # caps count this run only
     move(entry, "working")
@@ -1434,7 +1447,7 @@ def enforce_caps(state, ledger, out):
         if not verdict:
             continue
         new, reason = verdict
-        if not stop(entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        if not stop(state, entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
         move(entry, new, reason)
         out.append(f"{ticket} {new}: {reason}; {entry['branch']} and its worktree are kept")
 
@@ -1608,7 +1621,7 @@ def install(args):
         state["relay_handle"] = ensure_relay(state)
     try: state["automation_id"] = register_heartbeat(state)
     except ValueError:
-        if state.get("relay_spawned"): stop({"worker_handle": state["relay_handle"]}, [])
+        if state.get("relay_spawned"): stop(state, {"worker_handle": state["relay_handle"]}, [])
         raise
     save(directory / "state.json", state)
     print(f"Factory installed for {args.feature} on {branch} ({state['mode']})")
@@ -1619,16 +1632,16 @@ def uninstall(args):
     directory = state_dir(args.project)
     with tick_lock(directory) as (state, ledger):
         out = []
-        stop_all(ledger, out, "stopped by uninstall")
+        stop_all(state, ledger, out, "stopped by uninstall")
         update_cards(state, ledger, out)
         try:
             if state["automation_id"]: remove_heartbeat(state["automation_id"])
         except ValueError as error:
             out.append(f"heartbeat not removed ({error}); uninstalling anyway")
-        if state.get("relay_spawned") and not stop({"worker_handle": state["relay_handle"]}, out):
+        if state.get("relay_spawned") and not stop(state, {"worker_handle": state["relay_handle"]}, out):
             out.append(f"relay {state['relay_handle']} did not stop; {close_hint(state['relay_handle'])}")
         for review in [*state.get("past_reviews", []), state.get("final_review_handle")]:
-            if is_ao(review) and not stop({"worker_handle": review}, out):
+            if is_ao(review) and not stop(state, {"worker_handle": review}, out):
                 out.append(f"final review {review} did not stop; {close_hint(review)}")
         if state.get("runner") == "ao":
             for feature in [*state.get("done_features", []), state["feature"]]:
@@ -1821,7 +1834,7 @@ def pause(args):
         return
     with tick_lock(directory) as (state, ledger):
         out = []
-        stop_all(ledger, out, "stopped by pause --now")
+        stop_all(state, ledger, out, "stopped by pause --now")
         update_cards(state, ledger, out)
         state["mode"] = "paused"
         save(directory / "ledger.json", ledger)
@@ -1829,12 +1842,12 @@ def pause(args):
     print("\n".join([*out, "factory paused"]))
 
 
-def stop_all(ledger, out, reason):
+def stop_all(state, ledger, out, reason):
     """Stop every working worker; its ticket is interrupted and keeps its branch and worktree."""
     for ticket, entry in ledger.items():
         if entry["state"] != "working":
             continue
-        if not stop(entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        if not stop(state, entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
         move(entry, "interrupted", reason)
         out.append(f"interrupted {ticket}; {entry['branch']} and its worktree are kept")
 

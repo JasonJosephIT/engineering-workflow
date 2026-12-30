@@ -2393,7 +2393,9 @@ elif args[:2] == ['session', 'get']:
     if not s: fail('session not found')
     out({{'session': {{'id': args[2], 'projectId': 'demo', 'kind': s['kind'], 'isTerminated': s['dead']}}}})
 elif args[:2] == ['session', 'kill']:
-    s = sessions[args[2]]; s['dead'] = True; save()
+    s = sessions[args[2]]
+    if s['dead']: fail('session has already ended')
+    s['dead'] = True; save()
     hook = control / 'on-kill'  # Python that a test wants to happen just before AO looks at the worktree
     if hook.exists(): code = hook.read_text(); hook.unlink(); exec(code)
     if s['path'] and Path(s['path']).exists() and not git('status', '--porcelain', cwd=s['path']).stdout.strip():
@@ -2428,7 +2430,7 @@ class AoRunnerTests(unittest.TestCase):
     """The same factory with --runner ao: AO sessions and worktrees, a launchd heartbeat, an orchestrator relay.
     Borrows FactoryTests' fixture and helpers, not its tests."""
     tearDown, git, cli, orca_calls = FactoryTests.tearDown, FactoryTests.git, FactoryTests.cli, FactoryTests.orca_calls
-    ledger, state = FactoryTests.ledger, FactoryTests.state
+    ledger, state, git_that, armed = FactoryTests.ledger, FactoryTests.state, FactoryTests.git_that, FactoryTests.armed
 
     def setUp(self):
         FactoryTests.setUp(self)
@@ -2703,10 +2705,15 @@ class AoRunnerTests(unittest.TestCase):
                 kept = self.git('for-each-ref', '--format=%(refname:short)', f'refs/heads/factory/demo-{number}-left-*')
                 self.assertEqual(self.git('show', f'{kept}:late.txt'), way); self.assertIn(kept, out)
 
-    def commit_while_the_session_ends(self, tree):
+    def commit_while_the_session_ends(self, tree, then=''):
         (self.ao_dir / 'on-kill').write_text(
             f"tree = {str(tree)!r}; git('switch', '-q', '--detach', cwd=tree); (Path(tree) / 'last.txt').write_text('last')\n"
-            "git('add', '-A', cwd=tree); git('commit', '-qm', 'last', cwd=tree)\n")
+            f"git('add', '-A', cwd=tree); git('commit', '-qm', 'last', cwd=tree)\n{then}\n")
+
+    def the_ticket_goes_on(self):
+        self.cli('requeue', '01'); out = self.cli('resume').stdout
+        self.assertEqual((self.ledger()['01']['state'], self.ticket_tree().is_dir()), ('working', True))
+        return out
 
     def the_last_commit_is_kept(self, out):
         kept = self.git('for-each-ref', '--format=%(refname:short)', 'refs/heads/factory/demo-01-left-*')
@@ -2716,8 +2723,42 @@ class AoRunnerTests(unittest.TestCase):
     def test_ao_a_commit_made_while_a_pause_ends_the_session_is_kept(self):
         self.install_ao(); self.cli('tick'); self.commit_while_the_session_ends(self.ticket_tree())
         self.the_last_commit_is_kept(self.cli('pause', '--now').stdout)
-        self.cli('requeue', '01'); self.cli('resume')  # and the ticket goes on where it was
-        self.assertEqual((self.ledger()['01']['state'], self.ticket_tree().is_dir()), ('working', True))
+        self.the_ticket_goes_on()
+
+    def test_ao_a_worker_whose_worktree_cannot_be_locked_is_left_running(self):
+        self.install_ao(); self.cli('tick'); tree = self.ticket_tree(); self.commit_while_the_session_ends(tree)
+        self.git_that(['worktree', 'lock'], self.project, 'sys.exit(1)'); self.armed()
+        out = self.cli('pause', '--now').stdout
+        self.assertIn(f'could not lock {tree}', out); self.assertIn('did not stop', out)
+        self.assertEqual(([c for c in self.ao_calls() if c[:2] == ['session', 'kill']], tree.is_dir()), ([], True))
+
+    def test_ao_a_commit_stays_with_git_when_the_worktrees_cannot_be_listed(self):
+        self.install_ao(); self.cli('tick'); self.git_that(['worktree', 'list'], self.project, 'sys.exit(1)')
+        self.commit_while_the_session_ends(self.ticket_tree(), f"open({str(self.base / 'armed')!r}, 'w').close()")
+        self.assertIn('git still has it', self.cli('pause', '--now').stdout)
+        self.assertIn('locked factory', self.git('worktree', 'list', '--porcelain'))
+        self.the_last_commit_is_kept(self.the_ticket_goes_on())
+
+    def test_ao_a_commit_is_kept_when_the_factory_dies_while_it_stops_the_worker(self):
+        for way in ('pause again', 'next tick'):
+            with self.subTest(way):
+                self.tearDown(); self.setUp()
+                self.install_ao(); self.cli('tick'); tree = self.ticket_tree()
+                self.commit_while_the_session_ends(tree, "import shutil; shutil.rmtree(tree); os.kill(os.getppid(), 9)")
+                self.cli('pause', '--now', ok=False)
+                self.assertEqual((self.ledger()['01']['state'], tree.exists()), ('working', False))
+                if way == 'pause again': self.the_last_commit_is_kept(self.cli('pause', '--now').stdout); self.the_ticket_goes_on()
+                else: self.cli('tick'); self.the_last_commit_is_kept(self.the_ticket_goes_on())
+
+    def test_ao_a_stop_that_is_not_confirmed_keeps_the_lock_for_when_the_session_does_end(self):
+        self.install_ao(); self.cli('tick'); tree = self.ticket_tree()
+        self.commit_while_the_session_ends(tree, "s['dead'] = False; save(); fail('timed out')")
+        self.assertIn('did not stop', self.cli('pause', '--now').stdout)
+        self.assertIn('locked factory', self.git('worktree', 'list', '--porcelain'))
+        shutil.rmtree(tree); sessions = json.loads((self.ao_dir / 'sessions.json').read_text())  # AO ends it later
+        for session in sessions.values(): session['dead'] = session['dead'] or session['path'] == str(tree)
+        (self.ao_dir / 'sessions.json').write_text(json.dumps(sessions))
+        self.the_last_commit_is_kept(self.the_ticket_goes_on())
 
     def test_ao_a_commit_made_while_the_cleanup_ends_the_session_is_kept(self):
         self.install_ao(); self.cli('tick'); tree = self.ticket_tree()
