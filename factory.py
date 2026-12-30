@@ -807,6 +807,7 @@ def climb_baseline(state, entry):
         own, tip = (git("rev-parse", f"refs/heads/{b}", cwd=entry["worktree"]) for b in (entry["branch"], state["integration_branch"]))
         if own != tip and git("merge-base", "--is-ancestor", own, tip, cwd=entry["worktree"]) is not None:
             move_branch(entry["worktree"], entry["branch"], own, tip)
+        if git("branch", "--show-current", cwd=entry["worktree"]) != entry["branch"]: return f"worktree is not on {entry['branch']}"
     except (ValueError, subprocess.TimeoutExpired) as error:
         return str(error)
     score = measure(state, command, state["integration_branch"])
@@ -1066,13 +1067,38 @@ def undo_landing(state, entry):
 
 
 def keep_loose_commits(worktree, branch):
-    """A branch for commits on a detached HEAD, which would be lost with the worktree or a checkout; its name, or None."""
+    """A branch for commits on a detached HEAD, which would be lost with the worktree or a checkout; its name, or None
+    when there are none. ValueError when it cannot be made: then nothing may be removed."""
     head = git("rev-parse", "HEAD", cwd=worktree)
     if not head or git("branch", "--show-current", cwd=worktree) or git("for-each-ref", "--contains", head, "refs/heads", cwd=worktree):
         return None
     name = f"{branch}-left-{head[:10]}"
     git("branch", name, head, cwd=worktree)
+    if git("rev-parse", f"refs/heads/{name}", cwd=worktree) != head: raise ValueError(f"could not save the commits on no branch as {name}")
     return name
+
+
+def clean_up(state, ticket, entry, out):
+    """Stop a merged ticket's worker and remove its worktree, but never the only copy of work: commits on no branch get
+    one, the last look comes after the worker has stopped, and what is not safe to remove stays and is named."""
+    review, checkout, tree = ticket == REVIEW, state["integration_checkout"], Path(entry["worktree"])
+    def save_loose():
+        kept = tree.is_dir() and keep_loose_commits(tree, entry["branch"])
+        if kept: out.append(f"{ticket}: commits that were on no branch are kept on {kept}")
+    try:
+        save_loose()  # AO drops a clean worktree when its session ends
+        if not stop(entry): raise ValueError(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        save_loose()
+        # a review's own branch is throwaway; anything its worktree holds on another branch is not
+        force = review and tree.is_dir() and git("branch", "--show-current", cwd=tree) == entry["branch"]
+        # without --force git keeps a worktree with changes: work a worker left after its report
+        if git("worktree", "remove", *(["--force"] if force else []), str(tree), cwd=checkout, timeout=300) is None and tree.exists():
+            raise ValueError("it has changes that did not merge")
+    except (ValueError, subprocess.TimeoutExpired) as error:
+        out.append(f"worktree for {ticket} kept: {error}: {tree}")
+        return
+    if state.get("runner") == "ao" or review:  # merged work lives on the integration branch; drop the local claim branch
+        git("branch", "-D" if review else "-d", entry["branch"], cwd=checkout)
 
 
 def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
@@ -1102,21 +1128,8 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
     persist()  # before the cleanup: an "approved" entry without its worktree could never be checked again
     if not review and git("rev-parse", f"refs/heads/{entry['branch']}", cwd=state["integration_checkout"]) != entry["tip"]:
         out.append(f"{ticket}: later commits on {entry['branch']} did not merge; the branch is kept")
-    there = Path(entry["worktree"]).is_dir()
-    if there and (kept := keep_loose_commits(entry["worktree"], entry["branch"])):
-        out.append(f"{ticket}: commits that were on no branch are kept on {kept}")
-    # a review's own branch is throwaway; anything its worktree holds on another branch is not
-    disposable = review and there and git("branch", "--show-current", cwd=entry["worktree"]) == entry["branch"]
     card(state, ticket, entry, out)  # before the worktree, and with it the Orca card, goes away
-    if state.get("runner") == "ao" and not stop(entry):
-        out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
-    try:  # without --force: work a worker left after its report is kept, not deleted
-        if (git("worktree", "remove", *(["--force"] if disposable else []), entry["worktree"], cwd=state["integration_checkout"],
-                timeout=300) is None and Path(entry["worktree"]).exists()):
-            out.append(f"worktree for {ticket} kept, it has changes that did not merge: {entry['worktree']}")
-    except subprocess.TimeoutExpired: out.append(f"worktree for {ticket} not removed: git timed out")
-    if state.get("runner") == "ao" or review:  # merged work lives on the integration branch; drop the local claim branch
-        git("branch", "-D" if review else "-d", entry["branch"], cwd=state["integration_checkout"])
+    clean_up(state, ticket, entry, out)
     out.append(f"final review done: {review_file(state)}" if review else f"merged {ticket} into {state['integration_branch']}")
     if state.get("ping_merges") and not review:  # a queued feature: the person asked to hear about each ticket it builds
         ping(state, f"BUILT: {state['feature']} {ticket} merged into {state['integration_branch']}", out)

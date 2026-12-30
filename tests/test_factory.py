@@ -30,6 +30,8 @@ args = sys.argv[1:]
 with open(control / 'log.jsonl', 'a') as log: log.write(json.dumps(args) + '\\n')
 words = ' '.join(a for a in args if not a.startswith('-'))
 def reply(ok=True, **result): print(json.dumps({{'ok': ok, 'result': result}}))
+hook = control / 'on-completed'  # Python that a test wants to happen while the merged ticket's card is set
+if 'completed' in args and hook.exists(): code = hook.read_text(); hook.unlink(); exec(code)
 if (control / 'non-dict').exists(): print('[]')
 elif words.startswith('repo show'): reply(ok=not (control / 'unregistered').exists())
 elif words.startswith('automations create'): reply(automation={{'id': 'auto_1'}})
@@ -2141,6 +2143,48 @@ sys.exit(code)
         self.assertEqual(self.ledger()['01']['state'], 'merged')
         kept = self.git('for-each-ref', '--format=%(refname:short)', 'refs/heads/factory/demo-01-left-*')
         self.assertIn(kept, out); self.assertEqual(self.git('show', f'{kept}:late.txt'), 'late')
+
+    def during_cleanup(self, tree, *commands, write):
+        """Git commands and a new file in a worktree, at the moment its merged ticket's card is set."""
+        (self.orca_dir / 'on-completed').write_text(
+            f"import subprocess\nfor c in {list(commands[:1])!r}: subprocess.run(['git', *c], cwd={str(tree)!r}, check=True)\n"
+            f"open({str(tree / write)!r}, 'w').write('late')\n"
+            f"for c in {list(commands[1:])!r}: subprocess.run(['git', *c], cwd={str(tree)!r}, check=True)\n")
+
+    def test_a_commit_on_no_branch_made_during_the_cleanup_is_kept_too(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+        self.during_cleanup(self.worktree, ['switch', '-q', '--detach'], ['add', '-A'], ['commit', '-qm', 'late'], write='late.txt')
+        out = self.approve().stdout
+        kept = self.git('for-each-ref', '--format=%(refname:short)', 'refs/heads/factory/demo-01-left-*')
+        self.assertIn(kept, out); self.assertEqual(self.git('show', f'{kept}:late.txt'), 'late')
+        calls = self.orca_calls()
+        self.assertIn(['terminal', 'close', '--terminal', 'term_1', '--json'], calls)  # nobody writes there any more
+
+    def test_a_review_worktree_that_leaves_its_branch_during_the_cleanup_is_kept(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        tree = self.state_dir / 'worktrees' / 'demo-review'
+        self.during_cleanup(tree, ['checkout', '-q', 'main'], write='notes.txt')
+        self.cli('report', 'review', 'approved', '--slowed-by', 'nothing', project=tree)
+        self.assertEqual((self.ledger()['review']['state'], (tree / 'notes.txt').read_text()), ('merged', 'late'))
+
+    def test_a_worktree_whose_loose_commit_cannot_be_saved_stays(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        tree = self.state_dir / 'worktrees' / 'demo-review'
+        self.git('switch', '-q', '--detach', cwd=tree); (tree / 'late.txt').write_text('late')
+        self.git('add', '-A', cwd=tree); self.git('commit', '-qm', 'late', cwd=tree); head = self.git('rev-parse', 'HEAD', cwd=tree)
+        self.git('branch', f'factory/demo-review-left-{head[:10]}', 'build/demo')  # the name is taken
+        out = self.cli('report', 'review', 'approved', '--slowed-by', 'nothing', project=tree).stdout
+        self.assertIn('could not save the commits', out)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=tree), head)
+
+    def test_a_climb_is_not_started_on_another_branch(self):
+        self.add_climb(metric='`cat bench.txt` (lower is better)')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()  # parked: no number yet
+        (self.project / 'bench.txt').write_text('70\n'); self.git('add', '-A'); self.git('commit', '-qm', 'the benchmark')
+        self.git('checkout', '-q', 'main', cwd=self.state_dir / 'worktrees' / 'demo-climb')
+        self.cli('requeue', 'climb'); self.cli('tick')
+        entry = self.ledger()['climb']
+        self.assertEqual((entry['state'], entry['reason']), ('needs-you', 'worktree is not on factory/demo-climb'))
 
     def test_work_in_a_review_worktree_that_left_its_branch_is_kept(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
