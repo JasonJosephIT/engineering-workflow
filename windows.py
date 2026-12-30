@@ -12,7 +12,7 @@ import tempfile
 import time
 from xml.sax.saxutils import escape
 
-LOCK_SH, LOCK_EX, LOCK_NB = 1, 2, 4  # fcntl's names; a shared lock is exclusive here
+LOCK_SH, LOCK_EX, LOCK_NB = 1, 2, 4  # fcntl's names; a shared lock is exclusive here: readers wait for each other, briefly
 HIDDEN = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP  # no console window, no Ctrl+C from ours
 SUSPENDED, KILL_ON_CLOSE = 0x4, 0x2000
 NOW = "tick-now"  # in the state dir: the next task run skips its precheck
@@ -44,7 +44,9 @@ kernel32.CreateJobObjectW.restype = ctypes.c_void_p
 
 class Tree:
     """A process and everything it starts, in a job object: kill() ends them all, also one whose parent is gone
-    (taskkill /T can miss those), and so does our own death. Started suspended, so nothing escapes before it is in."""
+    (taskkill /T can miss those), and so does our own death. Started suspended, so nothing escapes before it is in.
+    ponytail: killed right between those two calls, we leave one suspended process that never ran; Python's Popen
+    cannot start a process inside a job."""
 
     def __init__(self, args, **options):
         self.job, limits = ctypes.c_void_p(kernel32.CreateJobObjectW(None, None)), Limits(flags=KILL_ON_CLOSE)
@@ -133,9 +135,9 @@ def tick_now(label, directory):
 def main(python, checkout, directory, *env):
     os.environ.update(pair.split("=", 1) for pair in env if not pair.startswith("PATH="))
     os.environ["PATH"] = os.pathsep.join([*(pair[5:] for pair in env if pair.startswith("PATH=")), os.environ.get("PATH", "")])
-    asked = Path(directory) / NOW
-    now = asked.exists()
-    asked.unlink(missing_ok=True)
+    try: now = (Path(directory) / NOW).unlink() is None  # in one step: a later request keeps its own marker
+    except FileNotFoundError: now = False
+    except OSError: now = True  # asked for, and in use this moment: it stays, for one tick too many
     with open(Path(directory) / "heartbeat.log", "a", encoding="utf-8") as log:
         for action in ("tick",) if now else ("precheck", "tick"):
             code = subprocess.run([python, "-B", str(Path(__file__).with_name("workflow.py")), "factory", action, "--project", checkout],

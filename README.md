@@ -145,7 +145,7 @@ factory refuses a worker when the AO project's permission mode is
 **On Windows** the factory runs natively, without WSL. Gates, proofs and reviews run in the bash of Git for Windows. When
 one ends or runs out of time, everything it started ends with it. The hourly task runs while you are signed in, and a
 worker's report starts that same task, so its log is `heartbeat.log`. `AO_CLI_COMMAND` must be an `.exe`, not a `.cmd`
-wrapper. Put `python3` in a gate only if it is Python on that PC and not the Microsoft Store stub.
+wrapper. In PowerShell, put `& ` before a command that starts with a quoted path. Put `python3` in a gate only if it is Python on that PC and not the Microsoft Store stub.
 
 The Orca runner needs the Orca CLI, the repo registered in Orca, an integration branch that is
 not main/master, and a committed `.engineering-workflow/gates.sh` whose last

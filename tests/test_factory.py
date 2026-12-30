@@ -1560,6 +1560,16 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(self.bash('git status')['hookSpecificOutput']['permissionDecision'], 'deny')
         self.assertLess(time.time() - begin, 6 * SLOW)
 
+    def test_a_capped_worker_can_report_from_a_folder_with_shell_characters_in_its_name(self):
+        sys.path.insert(0, str(ROOT)); import factory, workflow
+        home = self.base / "R & D (old) $1"; home.mkdir()
+        own = factory.workflow_command('report', '01', 'blocked', '--project', home)
+        allowed = lambda command: workflow.own_blocked_report({'command': command}, '01', home)
+        self.assertTrue(allowed(own)); self.assertTrue(allowed(own + ' --reason stuck'))
+        for more in (" --reason 'a & b'", " --reason '$(id)'", ' & id', ' $(id)', f' --reason {home}'):
+            with self.subTest(more): self.assertFalse(allowed(own + more))
+        self.assertFalse(allowed(factory.workflow_command('report', '01', 'blocked', '--project', home.parent / 'R & D')))
+
     def test_an_unexpected_hook_error_fails_closed(self):
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'workflow.py'), 'hook', '--platform', 'claude',
                                  '--event', 'PreToolUse'], input='[' * 100000, text=True, capture_output=True,
@@ -2555,6 +2565,7 @@ class AoRunnerTests(unittest.TestCase):
             fake_tool(self.fakebin, name, text)
         self.env.update(FAKE_AO_DIR=str(self.ao_dir), FAKE_AO_PROJECT=str(self.project), HOME=str(self.home),
                         AO_SESSION_ID='caller-1', EW_FACTORY_HEARTBEAT='launchd')
+        if WINDOWS: del self.env['AO_SESSION_ID']  # there a report from a session only starts the task: test_factory_windows.py
         self.env.pop('XDG_CONFIG_HOME', None)
         self.env.pop('AO_CLI_COMMAND', None)
 
@@ -2572,12 +2583,18 @@ class AoRunnerTests(unittest.TestCase):
     def ticket_tree(self, ticket='01'):
         return Path(self.ledger()[ticket]['worktree'])
 
+    def test_ao_the_heartbeat_uses_the_ao_that_the_factory_was_installed_with(self):
+        fake_tool(self.fakebin, 'runner-v2', FAKE_AO); name = 'runner-v2.exe' if WINDOWS else 'runner-v2'
+        self.env['AO_CLI_COMMAND'] = name; self.install_ao()
+        job = (self.ao_dir / 'task.xml').read_text('utf-16') if WINDOWS else next(self.home.rglob('*.plist')).read_text()
+        self.assertIn(str(self.fakebin / name).lower(), job.lower()); self.assertIn('AO_CLI_COMMAND', job)
+
     def test_ao_one_ticket_goes_from_ready_to_merged_without_orca(self):
         main_before = self.git('rev-parse', 'main')
         self.install_ao()
         state = self.state()
         label = 'com.engineering-workflow.factory.demo.demo'
-        self.assertEqual((state['runner'], state['ao_project'], state['automation_id'], state['relay_handle']),
+        self.assertEqual((state['runner'], state['ao_project'], state['automation_id'][:len(label)], state['relay_handle']),
                          ('ao', 'demo', label, 'ao:demo-1'))
         if not WINDOWS:  # its task: test_factory_windows.py
             plist = plistlib.loads((self.home / 'Library' / 'LaunchAgents' / f'{label}.plist').read_bytes())

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import graphlib
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -54,6 +55,7 @@ def save(path, value): write_atomic(path, encoded(value))
 def save_text(path, text): write_atomic(path, text.encode("utf-8", "replace"))
 def proof_file(state, ticket): return Path(state["state_dir"]) / "proofs" / f"{ticket}.txt"
 def slashed(path): return str(path).replace("\\", "/") if WINDOWS else str(path)  # what bash and PowerShell both read
+IN_BASH = " Run these commands with the Bash tool; PowerShell reads quotes differently." if WINDOWS else ""
 def workflow_command(*args): return shlex.join(map(slashed, (sys.executable, ROOT / "workflow.py", "factory", *args)))
 
 
@@ -239,6 +241,7 @@ def heartbeat_job(state):
     tools = dict.fromkeys(str(Path(p).parent) for p in (ao_executable(), shutil.which("git") or "/usr/bin/git"))
     env = {"PATH": os.pathsep.join([*tools, *([] if WINDOWS else ["/usr/bin", "/bin"])])}
     if os.environ.get("AO_DATA_DIR"): env["AO_DATA_DIR"] = os.environ["AO_DATA_DIR"]
+    if os.environ.get("AO_CLI_COMMAND"): env["AO_CLI_COMMAND"] = os.path.abspath(ao_executable())
     log = str(Path(state["state_dir"]) / "heartbeat.log")
     script = f"{workflow_command('precheck', '--project', checkout)} && {workflow_command('tick', '--project', checkout)}"
     return label, env, log, script
@@ -304,9 +307,12 @@ def remove_launchd(label):
 
 
 def register_task(state):
-    """An hourly Task Scheduler job: precheck, then tick, while the person is signed in; returns its label."""
+    """An hourly Task Scheduler job: precheck, then tick, while the person is signed in; returns its label, which ends
+    in a code for the checkout: two AO data folders can have the same project and feature."""
     label, env, *_ = heartbeat_job(state)
-    windows.register(label, state["integration_checkout"], state["state_dir"], env)
+    checkout = state["integration_checkout"]
+    label += "." + hashlib.sha256(os.path.normcase(checkout).encode("utf-8")).hexdigest()[:8]
+    windows.register(label, checkout, state["state_dir"], env)
     return label
 
 
@@ -1155,11 +1161,17 @@ def undo_landing(state, entry):
 
 
 def drop_empty(path):
-    """Remove a folder tree that has no files left, waiting a moment for a process that is ending; False when it stays."""
+    """Remove a folder tree that has no files left, waiting a moment for a process that is ending; False when it stays.
+    A link to a folder counts as a file: os.walk may follow one (a junction) out of the tree."""
+    def link(folder):
+        try: return getattr(os.lstat(folder), "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT or os.path.islink(folder)
+        except FileNotFoundError: return False
     for _ in range(20):
-        found = list(os.walk(path, topdown=False))
-        if any(files for _, _, files in found): return False
-        for folder, *_ in found:
+        found = []
+        for folder, folders, files in os.walk(path):
+            if files or any(link(os.path.join(folder, name)) for name in folders): return False
+            found.append(folder)
+        for folder in reversed(found):
             try: os.rmdir(folder)
             except OSError: pass
         if not os.path.exists(path): return True
@@ -1280,7 +1292,7 @@ def worker_brief(state, ticket, worktree, findings=None):
     return (f"Use the aew-factory skill ({kind}: {path}. Ticket id: {ticket['id']}. "
             f"Gate: {workflow_command('gate', '--ticket', ticket['id'], '--project', worktree)}. "
             f"Report: {workflow_command('report', ticket['id'], 'approved', '--detach', '--project', worktree)}"
-            f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", if stuck).'
+            f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", if stuck).' + IN_BASH
             + (f" An independent review refused your last commit: fix what {findings} lists, nothing else." if findings else ""))
 
 
@@ -1304,7 +1316,7 @@ def review_brief(state, entry, out):
             f"Gate: {workflow_command('gate', '--ticket', REVIEW, '--project', worktree)}. "
             f"Report: {workflow_command('report', REVIEW, 'approved', '--detach', '--project', worktree)}"
             f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", '
-            "when a finding needs the person).")
+            "when a finding needs the person)." + IN_BASH)
 
 
 def branch_name(state, ticket): return f"factory/{state['feature']}-{ticket}"
@@ -1791,17 +1803,29 @@ def report(args):
             raise ValueError(f"Ticket {args.ticket} is not working") from None
         save(report_file(directory, args.ticket),
              {"result": args.result, "reason": args.reason, "slowed_by": args.slowed_by, "tip": tip(entry)})
-    spawn_tick(directory) if args.detach else tick(directory)
+    in_session = WINDOWS and os.environ.get("AO_SESSION_ID") and windows_task(load(directory)[0])
+    spawn_tick(directory) if args.detach or in_session else tick(directory)
+
+
+def windows_task(state):
+    """The factory's Task Scheduler job on Windows with the ao runner, else None."""
+    job = state["automation_id"]
+    return job if WINDOWS and isinstance(job, str) and job.startswith(HEARTBEAT_PREFIX) else None
 
 
 def spawn_tick(directory):
     """Start tick detached from the caller (an agent's tool call has a timeout); its output goes to tick.log
     (heartbeat.log when Task Scheduler runs it)."""
     state = read_json(Path(directory) / "state.json")
-    checkout, job = state["integration_checkout"], state["automation_id"]
-    if WINDOWS and isinstance(job, str) and job.startswith(HEARTBEAT_PREFIX):
-        try: return windows.tick_now(job, directory)
-        except (OSError, ValueError, subprocess.SubprocessError): pass  # the task is gone: tick from here
+    checkout = state["integration_checkout"]
+    if windows_task(state):
+        try: return windows.tick_now(windows_task(state), directory)
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            # never from here: a tick inside a worker's session dies when it ends that session, maybe in a merge
+            problem, out = f"the factory's scheduled task did not start: {error}", []
+        ping(state, f"NEEDS YOU: {problem}. Reports are kept. Run {workflow_command('tick', '--project', checkout)} "
+                    "in your own terminal; reinstall the factory if its task is gone", out)
+        raise ValueError("; ".join([problem, "reports are kept", *(out or ["the person has been told"])]))
     with open(Path(directory) / "tick.log", "a") as log:
         subprocess.Popen([sys.executable, "-B", str(ROOT / "workflow.py"), "factory", "tick", "--project", checkout],
                          stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,

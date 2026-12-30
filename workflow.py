@@ -630,12 +630,15 @@ def own_blocked_report(inp, ticket, project):
     command, home = commands[0], os.path.normpath(str(project))
     if any(not isinstance(inp[k], str) or os.path.normpath(inp[k]) != home for k in ("workdir", "cwd") if k in inp):
         return False
-    if any(c in command for c in ";&|`$<>()\n\r\\"): return False
+    start = factory.workflow_command("report", ticket, "blocked")
+    if not command.startswith(start): return False
+    # Our own paths may hold such characters (R&D, Program Files (x86)); shlex quotes them, checked below.
+    if any(c in command[len(start):].replace(shlex.quote(factory.slashed(project)), "") for c in ";&|`$<>()\n\r\\"): return False
     try: words = shlex.split(command)
     except ValueError: return False
     # Exact strings, canonical quoting: no planted interpreter or workflow.py, no glob/brace/tilde/whitespace tricks.
     if shlex.join(words) != command: return False
-    if words[:6] != shlex.split(factory.workflow_command("report", ticket, "blocked")): return False
+    if words[:6] != shlex.split(start): return False
     seen, rest = set(), words[6:]
     while rest:
         flag = rest.pop(0)

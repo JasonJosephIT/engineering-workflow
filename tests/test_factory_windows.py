@@ -58,6 +58,13 @@ class WindowsTests(unittest.TestCase):
         folder.mkdir(); (folder / 'new.txt').write_text('x')
         self.assertFalse(factory.drop_empty(folder)); self.assertTrue((folder / 'new.txt').exists())
 
+    def test_a_folder_link_is_never_followed_out_of_the_tree(self):
+        import _winapi
+        away = self.base / 'away'; (away / 'empty').mkdir(parents=True)
+        tree = self.base / 'tree'; (tree / 'deep').mkdir(parents=True); _winapi.CreateJunction(str(away), str(tree / 'deep' / 'link'))
+        self.assertFalse(factory.drop_empty(tree))
+        self.assertTrue((away / 'empty').is_dir() and (tree / 'deep' / 'link').is_dir())
+
     def test_output_in_any_encoding_is_read(self):
         out, *_ = factory.run_bash(['-c', r"printf 'caf\xc3\xa9 \x81\n'"], self.base, 1)
         self.assertEqual(out, 'caf\u00e9 \ufffd\n')
@@ -118,7 +125,7 @@ class WindowsHeartbeatTests(unittest.TestCase):
     setUp, tearDown, git, cli = AoRunnerTests.setUp, AoRunnerTests.tearDown, FactoryTests.git, FactoryTests.cli
     ledger, state, install_ao = FactoryTests.ledger, FactoryTests.state, AoRunnerTests.install_ao
     ao_calls, ticket_tree, wait_for = AoRunnerTests.ao_calls, AoRunnerTests.ticket_tree, FactoryTests.wait_for
-    label = 'com.engineering-workflow.factory.demo.demo'
+    label = property(lambda self: self.state()['automation_id'])
 
     def calls(self): return [json.loads(line) for line in (self.ao_dir / 'schtasks.jsonl').read_text().splitlines()]
 
@@ -131,12 +138,22 @@ class WindowsHeartbeatTests(unittest.TestCase):
 
     def test_install_makes_an_hourly_task_and_uninstall_removes_it(self):
         self.install_ao()
-        self.assertEqual(self.state()['automation_id'], self.label)
+        label = self.label
+        self.assertRegex(label, r'^com\.engineering-workflow\.factory\.demo\.demo\.[0-9a-f]{8}$')
         command, _, find = self.task()
         self.assertEqual((Path(command).name, find('Interval'), find('ExecutionTimeLimit')), ('pythonw.exe', 'PT1H', 'PT0S'))
-        self.assertEqual(self.calls()[0][:3], ['/Create', '/TN', self.label])
+        self.assertEqual(self.calls()[0][:3], ['/Create', '/TN', label])
         self.cli('uninstall')
-        self.assertEqual(self.calls()[-1], ['/Delete', '/TN', self.label, '/F'])
+        self.assertEqual(self.calls()[-1], ['/Delete', '/TN', label, '/F'])
+
+    def test_two_checkouts_never_share_a_task(self):
+        labels, state = set(), {'ao_project': 'demo', 'feature': 'demo', 'state_dir': str(self.base)}
+        register, windows.register = windows.register, lambda label, *_: labels.add(label)
+        self.addCleanup(setattr, windows, 'register', register)
+        path = os.environ['PATH']; self.addCleanup(os.environ.__setitem__, 'PATH', path)
+        os.environ['PATH'] = self.env['PATH']
+        for checkout in ('C:/one', 'C:/two', 'c:\\ONE'): factory.register_task({**state, 'integration_checkout': checkout})
+        self.assertEqual(len(labels), 2)
 
     def test_the_task_ticks_when_there_is_work_and_only_then(self):
         self.install_ao('--paused')
@@ -152,20 +169,40 @@ class WindowsHeartbeatTests(unittest.TestCase):
         tree = self.ticket_tree()
         (tree / 'thing.txt').write_text('built\n')
         self.git('add', '-A', cwd=tree); self.git('commit', '-qm', 'Build thing', cwd=tree)
-        self.cli('report', '01', 'approved', '--slowed-by', 'nothing', '--detach', project=tree)
+        # without --detach too, when it comes from a session
+        self.cli('report', '01', 'approved', '--slowed-by', 'nothing', project=tree, env={**self.env, 'AO_SESSION_ID': 'demo-2'})
         self.assertEqual(self.calls()[-1], ['/Run', '/TN', self.label])
         self.assertEqual(self.ledger()['01']['state'], 'approved')  # nothing ticked here
         command, arguments, _ = self.task()
         subprocess.run(f'"{command}" {arguments}', env=self.env, timeout=120)
         self.assertEqual(self.ledger()['01']['state'], 'merged')
 
-    def test_without_its_task_a_report_still_ticks(self):
-        self.install_ao(); self.cli('tick')
+    def test_a_report_whose_task_does_not_start_is_kept_and_the_person_is_told(self):
+        self.install_ao(); self.cli('tick'); last = self.state()['last_tick']
         fake_tool(self.fakebin, 'schtasks', f'#!{sys.executable}\nimport sys; sys.exit(1)\n')
         tree = self.ticket_tree()
-        self.cli('report', '01', 'blocked', '--reason', 'x', '--detach', project=tree)
-        last = self.state()['last_tick']
-        self.wait_for(lambda: self.state()['last_tick'] != last)
+        self.assertIn('did not start', self.cli('report', '01', 'blocked', '--reason', 'x', '--detach', project=tree, ok=False).stderr)
+        self.assertEqual((self.ledger()['01']['state'], self.state()['last_tick']), ('needs-you', last))
+        told = [c[c.index('--message') + 1] for c in self.ao_calls() if c[:1] == ['send']][-1]
+        self.assertTrue(told.startswith('NEEDS YOU: '), told); self.assertIn('did not start', told)
+
+    def test_a_tick_asked_for_while_the_hourly_run_starts_is_not_lost(self):
+        ran, asked, exists, run = [], [], Path.exists, subprocess.run
+        self.addCleanup(setattr, Path, 'exists', exists); self.addCleanup(setattr, subprocess, 'run', run)
+        def ask():
+            if not asked: asked.append(1); (self.base / windows.NOW).touch()
+        def late(path):  # asked for right after the hourly run looked
+            found = exists(path)
+            if path.name == windows.NOW: ask()
+            return found
+        def fake(args, **_):
+            ran.append(args[4])
+            ask()
+            return subprocess.CompletedProcess(args, 1)
+        Path.exists, subprocess.run = late, fake
+        path = os.environ['PATH']; self.addCleanup(os.environ.__setitem__, 'PATH', path)
+        for _ in range(3): windows.main('python', str(self.base), str(self.base))
+        self.assertEqual(ran, ['precheck', 'tick', 'precheck'])
 
 
 del AoRunnerTests, FactoryTests  # imported fixtures, not tests of this file
