@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import hashlib
 import json
 import os
@@ -12,6 +11,9 @@ import re
 import subprocess
 import tempfile
 import uuid
+
+if os.name == "nt": import windows as fcntl  # the same flock names
+else: import fcntl
 
 PROJECT_FILE = '.engineering-workflow-project.json'
 SECTIONS = ('outcome', 'purpose_decisions', 'evidence_limits', 'standards_implications', 'your_attention')

@@ -1,5 +1,7 @@
 """Factory CLI tests: a temp git repo and a fake `orca` on PATH that logs every call."""
 from datetime import datetime, timedelta, timezone
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,8 +14,62 @@ import sys
 import tempfile
 import time
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+WINDOWS = os.name == 'nt'
+SLOW = 5 if WINDOWS else 1  # every process start is scanned there
+LOCK = f"import sys; sys.path.insert(0, {str(ROOT)!r}); from factory import fcntl; import time; "  # for a process that holds a lock
+
+
+def fake_tool(folder, name, source):
+    """A Python script on PATH as `name`. Windows starts only real programs, so there it goes behind the launcher that
+    pip uses for its own commands: launcher, #! line, zip."""
+    if not WINDOWS:
+        (folder / name).write_text(source); (folder / name).chmod(0o755)
+        return
+    import pip
+    launcher = (Path(pip.__file__).parent / '_vendor' / 'distlib' / 't64.exe').read_bytes()
+    shebang, body = source.split('\n', 1)
+    made = Path(tempfile.gettempdir()) / 'ew-fake-tools' / f'{hashlib.sha256(launcher + source.encode()).hexdigest()[:16]}.exe'
+    if not made.exists():  # built once: Windows scans every new program the first time it starts
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, 'w') as archive: archive.writestr('__main__.py', body)
+        made.parent.mkdir(exist_ok=True)
+        part = made.with_suffix(f'.{os.getpid()}')
+        part.write_bytes(launcher + f'#!"{shebang[2:]}"\n'.encode() + packed.getvalue()); os.replace(part, made)
+    (folder / f'{name}.exe').unlink(missing_ok=True); os.link(made, folder / f'{name}.exe')
+
+
+# for a fake tool: kill the factory that started it
+CRASH = """import os, sys
+def crash():
+    if os.name == 'nt':  # our parent is the launcher; the factory started that
+        import ctypes
+        k, info = ctypes.WinDLL('kernel32'), (ctypes.c_void_p * 6)()
+        k.OpenProcess.restype = ctypes.c_void_p
+        launcher = ctypes.c_void_p(k.OpenProcess(0x1000, False, os.getppid()))
+        ctypes.WinDLL('ntdll').NtQueryInformationProcess(launcher, 0, info, ctypes.sizeof(info), None)
+        os.kill(info[5], 9)
+    else: os.kill(os.getppid(), 9)
+    sys.exit(1)
+"""
+
+
+def bash():
+    if not WINDOWS: return 'bash'
+    import windows
+    return windows.bash()
+
+
+def shell(path): return shlex.quote(Path(path).as_posix())  # a path as the factory writes it into a command line
+
+
+def odd_file(path):
+    """A path that must never be read like a file: a FIFO, or on Windows, which has none, a folder."""
+    os.mkfifo(path) if hasattr(os, 'mkfifo') else path.mkdir()
+
+
 TICKET = """# 01: Thing
 
 **Status:** ready-for-agent
@@ -59,14 +115,14 @@ GATES = 'echo "checking"\necho "${FAKE_GATE:-GATES: PASS}"\n'
 
 class FactoryTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=WINDOWS)  # a detached tick may still be ending
         self.base = Path(self.tmp.name).resolve()
         self.project = self.base / 'project with spaces'; self.project.mkdir()
         self.orca_dir = self.base / 'orca'; self.orca_dir.mkdir()
         self.fakebin = self.base / 'fake bin'; self.fakebin.mkdir()
         for name in ('orca', 'orca-ide'):  # the adapter resolves orca-ide on Linux
-            orca = self.fakebin / name; orca.write_text(FAKE_ORCA); orca.chmod(0o755)
-        self.env = {**os.environ, 'PATH': f'{self.fakebin}:{os.environ["PATH"]}',
+            fake_tool(self.fakebin, name, FAKE_ORCA)
+        self.env = {**os.environ, 'PATH': f'{self.fakebin}{os.pathsep}{os.environ["PATH"]}',
                     'FAKE_ORCA_DIR': str(self.orca_dir)}
         self.env.pop('ORCA_CLI_COMMAND', None)
         self.git('init', '-q', '-b', 'main')
@@ -91,7 +147,7 @@ class FactoryTests(unittest.TestCase):
     def cli(self, action, *args, project=None, ok=True, env=None):
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'workflow.py'), 'factory', action,
                                  *args, '--project', str(project or self.project)],
-                                text=True, capture_output=True, env=env or self.env)
+                                text=True, encoding='utf-8', capture_output=True, env=env or self.env)
         if ok is not None: self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         return result
 
@@ -113,7 +169,7 @@ class FactoryTests(unittest.TestCase):
         self.assertIn('hourly', heartbeat)
         self.assertIn('--extra-agent-args=--model sonnet', heartbeat)
         self.assertIn(f'path:{self.project}', heartbeat)
-        self.assertIn(f"tick --detach --project '{self.project}'", heartbeat[heartbeat.index('--prompt') + 1])
+        self.assertIn(f"tick --detach --project {shell(self.project)}", heartbeat[heartbeat.index('--prompt') + 1])
         self.assertEqual(self.git('status', '--porcelain'), '')
         self.assertEqual(self.cli('status').stdout.splitlines()[0],
                          'factory: running · 1 ready · 0 building · 0 needs you')
@@ -143,7 +199,7 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual(len(parents), 3)
         self.assertEqual(self.git('show', 'build/demo:thing.txt'), 'built')
         self.assertFalse(self.worktree.exists())
-        self.assertNotIn(str(self.worktree), self.git('worktree', 'list'))
+        self.assertNotIn(self.worktree.as_posix(), self.git('worktree', 'list'))
         self.git('rev-parse', '--verify', 'refs/heads/factory/demo-01')
         self.assertEqual(self.git('rev-parse', 'main'), main_before)
         self.assertEqual(self.git('branch', '--show-current'), 'build/demo')
@@ -483,7 +539,7 @@ class FactoryTests(unittest.TestCase):
         first = self.start_gate('--ticket', '01')
         time.sleep(0.4)
         second = self.start_gate('--ticket', '01')
-        self.assertEqual((first.wait(timeout=30), second.wait(timeout=30)), (0, 0))
+        self.assertEqual((first.wait(timeout=30 * SLOW), second.wait(timeout=30 * SLOW)), (0, 0))
         marks = [line.split() for line in (self.base / 'runs.log').read_text().splitlines()]
         self.assertEqual([m[0] for m in marks], ['start', 'end', 'start', 'end'])
         times = [float(m[1]) for m in marks]
@@ -497,29 +553,31 @@ class FactoryTests(unittest.TestCase):
         self.slow_gate(60)
         dying = self.start_gate()
         time.sleep(1)
-        os.killpg(dying.pid, signal.SIGKILL); dying.wait()
+        if WINDOWS: dying.kill()  # its gate dies with it: the job object closes
+        else: os.killpg(dying.pid, signal.SIGKILL)
+        dying.wait()
         self.slow_gate(0)
         waiter = self.start_gate()
-        self.assertEqual(waiter.wait(timeout=15), 0)
+        self.assertEqual(waiter.wait(timeout=15 * SLOW), 0)
 
     def test_more_build_slots_let_gates_run_together(self):
         self.cli('install', '--feature', 'demo', '--paused')
         self.set_state(build_slots=2)
         self.slow_gate(1)
         runs = [self.start_gate(), self.start_gate()]
-        self.assertEqual([r.wait(timeout=30) for r in runs], [0, 0])
+        self.assertEqual([r.wait(timeout=30 * SLOW) for r in runs], [0, 0])
         marks = [line.split()[0] for line in (self.base / 'runs.log').read_text().splitlines()]
         self.assertEqual(marks, ['start', 'start', 'end', 'end'])  # overlap, whatever the machine's speed
 
     def test_tick_merge_gate_goes_through_the_queue_and_records_times(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick')
-        self.slow_gate(3)  # still running when the report arrives, on a busy machine too
+        self.slow_gate(3 * SLOW)  # still running when the report arrives, on a busy machine too
         self.git('commit', '-qam', 'Slow gate')
         self.git('merge', '-q', 'build/demo', cwd=self.worktree)
         holder = self.start_gate()
         time.sleep(0.4)
         self.cli('report', '01', 'approved', '--slowed-by', 'nothing', project=self.worktree)
-        holder.wait(timeout=30)
+        holder.wait(timeout=30 * SLOW)
         entry = self.ledger()['01']
         self.assertEqual(entry['state'], 'merged')
         self.assertGreater(entry['queue_wait_seconds'], 0.3)
@@ -647,7 +705,7 @@ class FactoryTests(unittest.TestCase):
         prompt = self.prompt(self.final_reviews()[0])
         self.assertIn(f'Use the aew-factory skill (final review brief) for demo on build/demo up to commit {tip}', prompt)
         self.assertIn(str(self.state_dir / 'final-review.md'), prompt)
-        self.assertIn(f"report review approved --detach --project '{tree}'", prompt)
+        self.assertIn(f"report review approved --detach --project {shell(tree)}", prompt)
         self.cli('precheck'); self.cli('tick')  # supervised while it works; one review, not one per tick
         self.assertEqual(len(self.final_reviews()), 1)
         self.assertIn('final review done', self.finish_review().stdout)
@@ -845,7 +903,7 @@ class FactoryTests(unittest.TestCase):
         climb_tree = self.state_dir / 'worktrees' / 'demo-climb'
         brief = self.prompt(self.launches()[-1])
         self.assertIn(f'(climb brief). Climb file: {climb_tree / ".scratch" / "demo" / "climb.md"}', brief)
-        self.assertIn(f"report climb approved --detach --project '{climb_tree}'", brief)
+        self.assertIn(f"report climb approved --detach --project {shell(climb_tree)}", brief)
         self.assertEqual(self.ledger()['climb']['state'], 'working')
         self.cli('precheck')
         self.finish_climb(45)
@@ -955,8 +1013,8 @@ class FactoryTests(unittest.TestCase):
         prompt = self.launches()[0][self.launches()[0].index('--prompt') + 1]
         self.assertTrue(prompt.startswith('Use the aew-factory skill (worker brief). '
                                           f'Ticket: {self.worktree / ".scratch/demo/issues/01-thing.md"}. Ticket id: 01. Gate: '), prompt)
-        self.assertIn(f"gate --ticket 01 --project '{self.worktree}'", prompt)
-        self.assertIn(f"report 01 approved --detach --project '{self.worktree}'", prompt)
+        self.assertIn(f"gate --ticket 01 --project {shell(self.worktree)}", prompt)
+        self.assertIn(f"report 01 approved --detach --project {shell(self.worktree)}", prompt)
         lock = json.loads((ROOT / 'workflow.lock.json').read_text())
         self.assertEqual(lock['skills']['aew-factory'], 'skills/factory')
     def test_worker_handle_is_read_from_a_legacy_launch_wrapped_reply(self):
@@ -1211,29 +1269,30 @@ class FactoryTests(unittest.TestCase):
         self.add_ticket('02'); self.cli('install', '--feature', 'demo'); self.set_state(max_turns=1); self.cli('tick')
         self.hook('PostToolUse', tool_name='Read', tool_input={'file_path': 'README.md'})
         capped = self.denied('Factory turn cap reached; run factory report 01 blocked')
-        workflow = str(ROOT / 'workflow.py')
-        def report(*args, python=sys.executable, script=workflow):  # the form factory.workflow_command emits
-            return shlex.join([python, script, 'factory', 'report', *args])
+        workflow = (ROOT / 'workflow.py').as_posix()
+        def report(*args, python=Path(sys.executable).as_posix(), script=workflow):  # the form factory.workflow_command emits
+            return shlex.join([python, script, 'factory', 'report', *(a.as_posix() if isinstance(a, Path) else a for a in args)])
         own = report('01', 'blocked')
         allowed = [own, report('01', 'blocked', '--reason', 'needs an API decision', '--slowed-by', "spec's gap"),
-                   report('01', 'blocked', '--detach', '--project', str(self.worktree), '--reason', 'stuck')]
+                   report('01', 'blocked', '--detach', '--project', self.worktree, '--reason', 'stuck')]
         for command in allowed:
             with self.subTest(allowed=command): self.assertEqual(self.bash(command), {})
         self.assertEqual(self.hook('PreToolUse', tool_name='exec_command',
                                    tool_input={'cmd': own, 'workdir': str(self.worktree)}), {})
-        link = self.base / 'python3'; link.symlink_to(sys.executable)
+        link = self.base / 'python3'
+        if not WINDOWS: link.symlink_to(sys.executable)
         denied = [report('02', 'blocked'), report('01', 'approved'), own + '; rm -rf x', own + ' && rm -rf x',
                   own + ' --reason $(id)', own + ' --reason `id`', own + '\nrm -rf x', own + ' extra',
                   own + ' --allow-bypass', own + ' --reason a --reason b', own + ' --reason', own + ' --reason=x',
                   own + ' | tee x', own + ' > x', own + ' "unclosed', own + ' --reason "needs a decision"',
                   own + ' --reason *', own + ' --reason {a,b}', own + ' --reason ~', own + ' #x',
                   own.replace(' 01 ', '\t01 '), own.replace(' 01 ', '\x0b01 '), own + ' ',
-                  report('01', 'blocked', python='python3'), report('01', 'blocked', python=str(link)),
-                  report('01', 'blocked', script=str(self.worktree / 'workflow.py')),
-                  report('01', 'blocked', script='workflow.py'), report('01', 'blocked', script=str(ROOT / 'other.py')),
+                  report('01', 'blocked', python='python3'), report('01', 'blocked', python=link.as_posix()),
+                  report('01', 'blocked', script=(self.worktree / 'workflow.py').as_posix()),
+                  report('01', 'blocked', script='workflow.py'), report('01', 'blocked', script=(ROOT / 'other.py').as_posix()),
                   f'sh {shlex.quote(workflow)} factory report 01 blocked',
-                  report('01', 'blocked', '--project', str(self.project)),
-                  report('01', 'blocked', '--project', str(self.state_dir / 'worktrees' / 'demo-02')),
+                  report('01', 'blocked', '--project', self.project),
+                  report('01', 'blocked', '--project', self.state_dir / 'worktrees' / 'demo-02'),
                   report('01', 'blocked', '--project', '.')]
         for command in denied:
             with self.subTest(denied=command): self.assertEqual(self.bash(command), capped)
@@ -1243,7 +1302,7 @@ class FactoryTests(unittest.TestCase):
                             ('exec_command', {'cmd': own, 'cwd': 'elsewhere'})):
             with self.subTest(tool=tool, given=given):
                 self.assertEqual(self.hook('PreToolUse', tool_name=tool, tool_input=given), capped)
-        brief = report('01', 'blocked', '--project', str(self.worktree), '--reason', 'stuck on it', '--slowed-by', 'spec')
+        brief = report('01', 'blocked', '--project', self.worktree, '--reason', 'stuck on it', '--slowed-by', 'spec')
         self.assertEqual(self.bash(brief), {})
         run = subprocess.run(shlex.split(brief), cwd=self.worktree, text=True, capture_output=True, env=self.env)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
@@ -1479,14 +1538,14 @@ class FactoryTests(unittest.TestCase):
     def test_a_held_counters_lock_or_fifo_never_hangs_the_hook_or_the_tick(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick')
         lock = self.worktree / '.engineering-workflow-state' / 'factory-turns.lock'
-        holder = subprocess.Popen([sys.executable, '-c', 'import fcntl,sys,time; f=open(sys.argv[1],"a"); '
+        holder = subprocess.Popen([sys.executable, '-c', LOCK + 'f=open(sys.argv[1],"a"); '
                                    'fcntl.flock(f, fcntl.LOCK_EX); print(1, flush=True); time.sleep(60)', str(lock)],
                                   stdout=subprocess.PIPE, text=True)
         try:
             holder.stdout.readline()
             begin = time.time()
             self.assertEqual(self.bash('git status'), self.denied('Factory state unreadable; tool call refused'))
-            self.assertLess(time.time() - begin, 6)
+            self.assertLess(time.time() - begin, 6 * SLOW)
             self.cli('tick')
             self.assertEqual(self.ledger()['01']['state'], 'working')
             ledger = self.ledger()
@@ -1496,10 +1555,20 @@ class FactoryTests(unittest.TestCase):
         finally:
             holder.kill(); holder.wait()
         self.cli('requeue', '01'); self.cli('tick')
-        self.counters_file().unlink(missing_ok=True); os.mkfifo(self.counters_file())
+        self.counters_file().unlink(missing_ok=True); odd_file(self.counters_file())
         begin = time.time()
         self.assertEqual(self.bash('git status')['hookSpecificOutput']['permissionDecision'], 'deny')
-        self.assertLess(time.time() - begin, 6)
+        self.assertLess(time.time() - begin, 6 * SLOW)
+
+    def test_a_capped_worker_can_report_from_a_folder_with_shell_characters_in_its_name(self):
+        sys.path.insert(0, str(ROOT)); import factory, workflow
+        home = self.base / "R & D (old) $1"; home.mkdir()
+        own = factory.workflow_command('report', '01', 'blocked', '--project', home)
+        allowed = lambda command: workflow.own_blocked_report({'command': command}, '01', home)
+        self.assertTrue(allowed(own)); self.assertTrue(allowed(own + ' --reason stuck'))
+        for more in (" --reason 'a & b'", " --reason '$(id)'", ' & id', ' $(id)', f' --reason {home}'):
+            with self.subTest(more): self.assertFalse(allowed(own + more))
+        self.assertFalse(allowed(factory.workflow_command('report', '01', 'blocked', '--project', home.parent / 'R & D')))
 
     def test_an_unexpected_hook_error_fails_closed(self):
         result = subprocess.run([sys.executable, '-B', str(ROOT / 'workflow.py'), 'hook', '--platform', 'claude',
@@ -1547,17 +1616,17 @@ class FactoryTests(unittest.TestCase):
 
     def test_a_hung_gate_is_killed_and_fails_with_timeout(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick')
-        (self.project / '.engineering-workflow' / 'gates.sh').write_text('sleep 60 &\nwait\necho "GATES: PASS"\n')
+        (self.project / '.engineering-workflow' / 'gates.sh').write_text('sleep 600 &\nwait\necho "GATES: PASS"\n')
         self.git('commit', '-qam', 'Hung gate'); self.build(); self.set_state(max_minutes=0.03)
         begin = time.time()
         self.assertIn('GATES: FAIL timeout', self.cli('gate', ok=False).stdout)
         self.approve()
         entry = self.ledger()['01']
         self.assertEqual((entry['state'], entry['reason']), ('needs-you', 'gate timed out on the ticket branch'))
-        self.assertLess(time.time() - begin, 20)
+        self.assertLess(time.time() - begin, 20 * SLOW)
 
     def wait_for(self, check, seconds=30):
-        deadline = time.time() + seconds
+        deadline = time.time() + seconds * SLOW
         while not check():
             self.assertLess(time.time(), deadline, 'timed out waiting')
             time.sleep(0.2)
@@ -1567,7 +1636,7 @@ class FactoryTests(unittest.TestCase):
         self.slow_gate(3); self.git('commit', '-qam', 'Slow gate')
         begin = time.time()
         self.approve('--detach')
-        self.assertLess(time.time() - begin, 2.5)
+        self.assertLess(time.time() - begin, 2.5 * SLOW)
         self.assertEqual(self.ledger()['01']['state'], 'approved')
         self.wait_for(lambda: self.state()['final_review'] == 'dispatched')  # saved as that tick ends
         self.assertEqual(self.ledger()['01']['state'], 'merged')
@@ -1578,15 +1647,15 @@ class FactoryTests(unittest.TestCase):
 
     def test_report_made_while_a_tick_holds_the_lock_returns_at_once_and_is_not_lost(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
-        holder = subprocess.Popen([sys.executable, '-c', 'import fcntl,sys,time; f=open(sys.argv[1],"a"); '
-                                   'fcntl.flock(f, fcntl.LOCK_EX); print(1, flush=True); time.sleep(8)',
+        holder = subprocess.Popen([sys.executable, '-c', LOCK + 'f=open(sys.argv[1],"a"); '
+                                   'fcntl.flock(f, fcntl.LOCK_EX); print(1, flush=True); time.sleep(60)',
                                    str(self.state_dir / 'tick.lock')], stdout=subprocess.PIPE, text=True)
         try:  # a tick holds its lock through a pre-merge gate, which can outlast the worker's tool call
             holder.stdout.readline()
             self.assertIn('Ticket ../ledger is not working', self.cli('report', '../ledger', 'approved', ok=False).stderr)
             begin = time.time()
             self.approve('--detach')
-            self.assertLess(time.time() - begin, 5)
+            self.assertLess(time.time() - begin, 5 * SLOW)
             (self.orca_dir / 'dead-term_1').touch()  # the worker exits once it has reported
         finally:
             holder.kill(); holder.wait(); holder.stdout.close()
@@ -1598,7 +1667,7 @@ class FactoryTests(unittest.TestCase):
         self.cli('install', '--feature', 'demo'); self.cli('tick')
         reports = self.state_dir / 'reports'
         (reports / '01.json').mkdir(parents=True); (reports / '01.json' / 'kept').write_text('x')
-        (reports / '02.json').write_text('not json'); os.mkfifo(reports / '03.json')
+        (reports / '02.json').write_text('not json'); odd_file(reports / '03.json')
         self.cli('tick'); self.cli('status')
         self.assertEqual((self.ledger()['01']['state'], list(reports.iterdir())), ('working', []))
 
@@ -1910,7 +1979,7 @@ class FactoryTests(unittest.TestCase):
         self.ticket_header('**Proof:** `cat app/i/page.test.sh; grep -q good thing.txt`')
         self.cli('install', '--feature', 'demo'); self.cli('tick')
         (self.worktree / 'app/[id]').mkdir()
-        for name in ('app/[id]/page.test.sh', ':odd.test.sh', 'a"quote.test.sh'): (self.worktree / name).write_text('x\n')
+        for name in ('app/[id]/page.test.sh', *([] if WINDOWS else [':odd.test.sh', 'a"quote.test.sh'])): (self.worktree / name).write_text('x\n')
         (self.worktree / 'app/i/page.test.sh').write_text('new\n')
         self.git('add', '-A', cwd=self.worktree); self.git('commit', '-qm', 'tests', cwd=self.worktree)
         self.git('rm', '-q', '--cached', 'app/i/page.test.sh', cwd=self.worktree)
@@ -1946,7 +2015,8 @@ class FactoryTests(unittest.TestCase):
     def test_bytes_that_are_not_text_never_crash_the_tick(self):
         self.gate_script(r"printf 'bad \377 output\n'"); self.rules(max_lines=5)
         self.cli('install', '--feature', 'demo'); self.cli('tick')
-        with open(os.fsencode(self.worktree) + b'/odd\xff.txt', 'w') as stream: stream.write('x\n' * 9)
+        odd = self.worktree / 'odd.txt' if WINDOWS else os.fsencode(self.worktree) + b'/odd\xff.txt'
+        with open(odd, 'w') as stream: stream.write('x\n' * 9)
         self.git('add', '-A', cwd=self.worktree); self.git('commit', '-qm', 'odd', cwd=self.worktree); self.approve()
         self.assertEqual(self.ledger()['01']['reason'], '9 changed lines outside tests, limit 5: split it')
 
@@ -2022,22 +2092,26 @@ class FactoryTests(unittest.TestCase):
         self.assertEqual((self.worktree / 'late.txt').read_text(), 'late\n')
         self.assertIn('kept', out)
 
+    def test_work_on_a_detached_head_left_in_a_merged_worktree_is_kept_too(self):
+        self.reviewer(f'cd "{self.worktree.as_posix()}" && git checkout -q --detach && echo late > late.txt; echo "REVIEW: PASS $5"')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); out = self.approve().stdout
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+        self.assertEqual((self.worktree / 'late.txt').read_text(), 'late\n')
+        self.assertIn('kept: it has changes', out)
+
     def git_that(self, words, cwd, code, after=False):
         """A git on PATH that runs Python `code` once, before or after the first real call that starts with `words` in
         `cwd`. armed() starts the wait; git(...) in `code` is the real one, crash() kills the factory."""
-        tool = self.fakebin / 'git'
-        tool.write_text(f"""#!{sys.executable}
-import os, signal, subprocess, sys
+        fake_tool(self.fakebin, 'git', f"""#!{sys.executable}
+import os, subprocess, sys
 def git(*args, cwd=None): return subprocess.run([{shutil.which('git')!r}, *args], cwd=cwd, stdout=subprocess.DEVNULL if args != tuple(sys.argv[1:]) else None).returncode
-def crash(): os.kill(os.getppid(), 9); sys.exit(1)
-now = sys.argv[1] in {words[0].split('|')!r} and sys.argv[2:{1 + len(words)}] == {list(words[1:])!r} and os.path.realpath(os.getcwd()) == {str(cwd)!r} and os.path.exists({str(self.base / 'armed')!r})
+{CRASH}now = sys.argv[1] in {words[0].split('|')!r} and sys.argv[2:{1 + len(words)}] == {list(words[1:])!r} and os.path.realpath(os.getcwd()) == {str(cwd)!r} and os.path.exists({str(self.base / 'armed')!r})
 if now: os.remove({str(self.base / 'armed')!r})
 if now and not {after}: {code}
 code = git(*sys.argv[1:])
 if now and {after}: {code}
 sys.exit(code)
 """)
-        tool.chmod(0o755)
 
     def armed(self): (self.base / 'armed').touch()
 
@@ -2102,9 +2176,9 @@ sys.exit(code)
         self.git('add', '-A'); self.submodule(self.project, 'a')
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.submodule(self.worktree, 'b'); self.approve()
         self.assertEqual(self.ledger()['01']['reason'], 'changes files outside its area chat: vendor')
-        agy = self.fakebin / 'agy'  # and the reviewer is shown it
-        agy.write_text('#!/bin/sh\nwhile [ "$1" != --add-dir ]; do shift; done; cat "$2/change.diff"\n'); agy.chmod(0o755)
-        shown = subprocess.run(['bash', str(ROOT / 'skills' / 'factory' / 'review.sh'), 'README.md', 'build/demo', 'factory/demo-01', 'none', 'x'],
+        fake_tool(self.fakebin, 'agy', f"#!{sys.executable}\nimport sys\n"  # and the reviewer is shown it
+                  "print(open(sys.argv[sys.argv.index('--add-dir') + 1] + '/change.diff').read())\n")
+        shown = subprocess.run([bash(), str(ROOT / 'skills' / 'factory' / 'review.sh'), 'README.md', 'build/demo', 'factory/demo-01', 'none', 'x'],
                                cwd=self.worktree, env=self.env, capture_output=True, text=True)
         self.assertIn('+Subproject commit ' + 'b' * 40, shown.stdout, shown.stderr)
 
@@ -2329,8 +2403,8 @@ sys.exit(code)
 
     def test_a_merge_that_takes_too_long_leaves_no_files_behind(self):
         self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
-        self.git_that(['update-ref'], self.project, "__import__('time').sleep(60)"); self.armed()
-        self.approve()  # the factory gives git 20 seconds here
+        self.git_that(['update-ref'], self.project, "__import__('time').sleep(90)"); self.armed()
+        self.approve()  # the factory gives git 20 seconds here, 60 on Windows
         self.assertEqual((self.ledger()['01']['reason'], self.git('status', '--porcelain')), ('merge timed out', ''))
         self.cli('approve', '01')
         self.assertEqual(self.ledger()['01']['state'], 'merged')
@@ -2471,6 +2545,9 @@ from pathlib import Path
 with open(Path(os.environ['FAKE_AO_DIR']) / 'launchctl.jsonl', 'a') as log: log.write(json.dumps(sys.argv[1:]) + '\\n')
 """
 FAKE_SYSTEMCTL = FAKE_LAUNCHCTL.replace('launchctl.jsonl', 'systemctl.jsonl')
+FAKE_SCHTASKS = FAKE_LAUNCHCTL.replace('launchctl.jsonl', 'schtasks.jsonl') + """
+if '/XML' in sys.argv: (Path(os.environ['FAKE_AO_DIR']) / 'task.xml').write_bytes(Path(sys.argv[sys.argv.index('/XML') + 1]).read_bytes())
+"""
 
 
 class AoRunnerTests(unittest.TestCase):
@@ -2483,10 +2560,12 @@ class AoRunnerTests(unittest.TestCase):
         FactoryTests.setUp(self)
         self.ao_dir = self.base / 'ao'; self.ao_dir.mkdir()
         self.home = self.base / 'home'; self.home.mkdir()
-        for name, text in (('ao', FAKE_AO), ('launchctl', FAKE_LAUNCHCTL), ('systemctl', FAKE_SYSTEMCTL)):
-            tool = self.fakebin / name; tool.write_text(text); tool.chmod(0o755)
+        for name, text in (('ao', FAKE_AO), ('launchctl', FAKE_LAUNCHCTL), ('systemctl', FAKE_SYSTEMCTL),
+                           ('schtasks', FAKE_SCHTASKS)):
+            fake_tool(self.fakebin, name, text)
         self.env.update(FAKE_AO_DIR=str(self.ao_dir), FAKE_AO_PROJECT=str(self.project), HOME=str(self.home),
                         AO_SESSION_ID='caller-1', EW_FACTORY_HEARTBEAT='launchd')
+        if WINDOWS: del self.env['AO_SESSION_ID']  # there a report from a session only starts the task: test_factory_windows.py
         self.env.pop('XDG_CONFIG_HOME', None)
         self.env.pop('AO_CLI_COMMAND', None)
 
@@ -2504,20 +2583,27 @@ class AoRunnerTests(unittest.TestCase):
     def ticket_tree(self, ticket='01'):
         return Path(self.ledger()[ticket]['worktree'])
 
+    def test_ao_the_heartbeat_uses_the_ao_that_the_factory_was_installed_with(self):
+        fake_tool(self.fakebin, 'runner-v2', FAKE_AO); name = 'runner-v2.exe' if WINDOWS else 'runner-v2'
+        self.env['AO_CLI_COMMAND'] = name; self.install_ao()
+        job = (self.ao_dir / 'task.xml').read_text('utf-16') if WINDOWS else next(self.home.rglob('*.plist')).read_text()
+        self.assertIn(str(self.fakebin / name).lower(), job.lower()); self.assertIn('AO_CLI_COMMAND', job)
+
     def test_ao_one_ticket_goes_from_ready_to_merged_without_orca(self):
         main_before = self.git('rev-parse', 'main')
         self.install_ao()
         state = self.state()
         label = 'com.engineering-workflow.factory.demo.demo'
-        self.assertEqual((state['runner'], state['ao_project'], state['automation_id'], state['relay_handle']),
+        self.assertEqual((state['runner'], state['ao_project'], state['automation_id'][:len(label)], state['relay_handle']),
                          ('ao', 'demo', label, 'ao:demo-1'))
-        plist = plistlib.loads((self.home / 'Library' / 'LaunchAgents' / f'{label}.plist').read_bytes())
-        self.assertEqual((plist['Label'], plist['StartInterval']), (label, 3600))
-        script = plist['ProgramArguments'][-1]
-        self.assertIn(f"precheck --project '{self.project}' && ", script)
-        self.assertTrue(script.endswith(f"tick --project '{self.project}'"), script)
-        launchctl = [json.loads(l) for l in (self.ao_dir / 'launchctl.jsonl').read_text().splitlines()]
-        self.assertEqual(launchctl[0][:2], ['bootstrap', f'gui/{os.getuid()}'])
+        if not WINDOWS:  # its task: test_factory_windows.py
+            plist = plistlib.loads((self.home / 'Library' / 'LaunchAgents' / f'{label}.plist').read_bytes())
+            self.assertEqual((plist['Label'], plist['StartInterval']), (label, 3600))
+            script = plist['ProgramArguments'][-1]
+            self.assertIn(f"precheck --project '{self.project}' && ", script)
+            self.assertTrue(script.endswith(f"tick --project '{self.project}'"), script)
+            launchctl = [json.loads(l) for l in (self.ao_dir / 'launchctl.jsonl').read_text().splitlines()]
+            self.assertEqual(launchctl[0][:2], ['bootstrap', f'gui/{os.getuid()}'])
         relay = [c for c in self.ao_calls() if c[:1] == ['spawn']][0]
         self.assertEqual(relay[relay.index('--kind') + 1], 'orchestrator')
         self.assertIn('Never edit files, merge, push', relay[relay.index('--prompt') + 1])
@@ -2538,7 +2624,7 @@ class AoRunnerTests(unittest.TestCase):
         brief = self.sends('demo-2')
         self.assertEqual(len(brief), 1)
         self.assertIn('Use the aew-factory skill (worker brief)', brief[0])
-        self.assertIn(f"--project {shlex.quote(str(tree))}", brief[0])
+        self.assertIn(f"--project {shell(tree)}", brief[0])
 
         (tree / 'thing.txt').write_text('built\n')
         self.git('add', '-A', cwd=tree); self.git('commit', '-qm', 'Build thing', cwd=tree)
@@ -2553,8 +2639,7 @@ class AoRunnerTests(unittest.TestCase):
 
     def test_ao_calls_drop_the_calling_sessions_identity(self):
         self.env['FAKE_AO_DIR'] = str(self.ao_dir)
-        probe = self.fakebin / 'ao'
-        probe.write_text(FAKE_AO.replace("args = sys.argv[1:]",
+        fake_tool(self.fakebin, 'ao', FAKE_AO.replace("args = sys.argv[1:]",
                                          "args = sys.argv[1:]\nassert 'AO_SESSION_ID' not in os.environ, 'leaked'"))
         self.install_ao(); self.cli('tick')
         self.assertEqual(self.ledger()['01']['state'], 'working')
@@ -2701,6 +2786,7 @@ class AoRunnerTests(unittest.TestCase):
         log = self.ao_dir / 'systemctl.jsonl'
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    @unittest.skipIf(WINDOWS, 'Windows has one heartbeat: Task Scheduler')
     def test_ao_install_on_linux_writes_an_hourly_systemd_user_timer(self):
         self.env['EW_FACTORY_HEARTBEAT'] = 'systemd'
         self.install_ao()
@@ -2718,6 +2804,7 @@ class AoRunnerTests(unittest.TestCase):
         self.assertFalse((self.home / 'Library' / 'LaunchAgents').exists())
         self.assertFalse((self.ao_dir / 'launchctl.jsonl').exists())
 
+    @unittest.skipIf(WINDOWS, 'Windows has one heartbeat: Task Scheduler')
     def test_ao_uninstall_disables_the_systemd_timer_even_after_a_platform_switch(self):
         self.env['EW_FACTORY_HEARTBEAT'] = 'systemd'
         self.install_ao()
@@ -2730,6 +2817,7 @@ class AoRunnerTests(unittest.TestCase):
         self.assertFalse((units / f'{label}.service').exists())
         self.assertFalse((self.ao_dir / 'launchctl.jsonl').exists())
 
+    @unittest.skipIf(WINDOWS, 'Windows has one heartbeat: Task Scheduler')
     def test_ao_heartbeat_backend_rejects_an_unknown_setting(self):
         self.env['EW_FACTORY_HEARTBEAT'] = 'cron'
         self.assertIn('EW_FACTORY_HEARTBEAT must be launchd or systemd', self.install_ao(ok=False).stderr)
@@ -2776,7 +2864,7 @@ class AoRunnerTests(unittest.TestCase):
         self.install_ao(); self.cli('tick'); tree = self.ticket_tree(); self.commit_while_the_session_ends(tree)
         self.git_that(['worktree', 'lock'], self.project, 'sys.exit(1)'); self.armed()
         out = self.cli('pause', '--now').stdout
-        self.assertIn(f'could not lock {tree}', out); self.assertIn('did not stop', out)
+        self.assertIn(f'could not lock {tree.as_posix()}', out); self.assertIn('did not stop', out)
         self.assertEqual(([c for c in self.ao_calls() if c[:2] == ['session', 'kill']], tree.is_dir()), ([], True))
 
     def test_ao_a_commit_stays_with_git_when_the_worktrees_cannot_be_listed(self):
@@ -2791,7 +2879,7 @@ class AoRunnerTests(unittest.TestCase):
             with self.subTest(way):
                 self.tearDown(); self.setUp()
                 self.install_ao(); self.cli('tick'); tree = self.ticket_tree()
-                self.commit_while_the_session_ends(tree, "import shutil; shutil.rmtree(tree); os.kill(os.getppid(), 9)")
+                self.commit_while_the_session_ends(tree, CRASH + "import shutil; shutil.rmtree(tree); crash()")
                 self.cli('pause', '--now', ok=False)
                 self.assertEqual((self.ledger()['01']['state'], tree.exists()), ('working', False))
                 if way == 'pause again': self.the_last_commit_is_kept(self.cli('pause', '--now').stdout); self.the_ticket_goes_on()
@@ -2803,7 +2891,7 @@ class AoRunnerTests(unittest.TestCase):
         self.assertIn('did not stop', self.cli('pause', '--now').stdout)
         self.assertIn('locked factory', self.git('worktree', 'list', '--porcelain'))
         shutil.rmtree(tree); sessions = json.loads((self.ao_dir / 'sessions.json').read_text())  # AO ends it later
-        for session in sessions.values(): session['dead'] = session['dead'] or session['path'] == str(tree)
+        for session in sessions.values(): session['dead'] = session['dead'] or Path(session['path'] or '.') == tree
         (self.ao_dir / 'sessions.json').write_text(json.dumps(sessions))
         self.the_last_commit_is_kept(self.the_ticket_goes_on())
 
@@ -2827,11 +2915,10 @@ class AoRunnerTests(unittest.TestCase):
         self.assertEqual(self.git('log', '-1', '--format=%s', 'factory/demo-final-review'), 'mine')
 
     def test_ao_uninstall_boots_out_the_heartbeat_and_kills_its_own_relay(self):
-        self.install_ao(); self.cli('tick'); self.cli('uninstall')
+        self.install_ao(); self.cli('tick'); label = self.state()['automation_id']; self.cli('uninstall')
         self.assertNotIn(['session', 'kill', 'demo-3'], self.ao_calls())  # no final review was started
-        label = 'com.engineering-workflow.factory.demo.demo'
-        launchctl = [json.loads(l) for l in (self.ao_dir / 'launchctl.jsonl').read_text().splitlines()]
-        self.assertEqual(launchctl[-1], ['bootout', f'gui/{os.getuid()}/{label}'])
+        calls = [json.loads(l) for l in (self.ao_dir / f"{'schtasks' if WINDOWS else 'launchctl'}.jsonl").read_text().splitlines()]
+        self.assertEqual(calls[-1], ['/Delete', '/TN', label, '/F'] if WINDOWS else ['bootout', f'gui/{os.getuid()}/{label}'])
         self.assertFalse((self.home / 'Library' / 'LaunchAgents' / f'{label}.plist').exists())
         self.assertIn(['session', 'kill', 'demo-1'], self.ao_calls())
         self.assertIn(['session', 'kill', 'demo-2'], self.ao_calls())

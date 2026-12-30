@@ -28,7 +28,7 @@
   },
   "files": {
     "LICENSE": "1ff535e3e56012b4b3af3a3418968032d4da65977fe302952019e33c5304a7cd",
-    "README.md": "999876edd9725c4f4abd15535601b3c0c7764c602d8e66a4a08c5834b3cca855",
+    "README.md": "ae47ca143bbe567024d0e6e13cb58426f085427d10b3815fb17ae2a24a6c1e60",
     "SOURCES.md": "47b8a42d7607f50a0f14b2d28be7605d30fab685173267ba0042cdcc7e103a40",
     "VERSION": "795d6bc79574d2aec03ad9cfec404bb95083c9dd210e6521e0d4199772d28d44",
     "adapters/agy.md": "84fd4338350bb3eb6dedd3de0111c583f43cecf88423079d0bd93d43156f88db",
@@ -36,10 +36,10 @@
     "adapters/codex.md": "46516026fb8324724491e905258fc31cc55cc6d486c836871362440fe43d4f88",
     "adapters/gemini.md": "5637fc45d4edf79e4e1fc05e5ec22d18b6c28b4683423aa0efc860555ac14b49",
     "core/REVIEW_CONTRACT.md": "298ba415ea78f5d8e9ce0ee3e4ce26b2f17cddc1e6f07b6d2d5384e22e2cec47",
-    "core/WORKFLOW.md": "c5c40aa8dc0f4745ebe95691eed08dc65d9a710f99f2b03968604c8c4a26812a",
-    "factory.py": "a4121c649195c27a0ff1cf6e3aec9fb52251f93e99fd9ca9a67947d4f59f19cc",
+    "core/WORKFLOW.md": "cf9612d61f53c56ee5ce254e5a8eb3fe5309677b8e5b2e3b2c7c3e8faba172e6",
+    "factory.py": "ca33d85cbee2cbc8d6c05bfa565272c43daea04e4e12fdce562112d60ffbbc90",
     "graphmap.py": "f6d30da123e11f00fd795e88f04779a1a055ab3f7c12f6488225902db720f8ba",
-    "reviews.py": "a462e3fab30bed27ccd4a6ee518789829093dddff4d86116d568609c826a125b",
+    "reviews.py": "f2feaf585e73944fd807f05511338ddd6f5c90c4da3f82cb8cf4bafafd0408d1",
     "skills/autopilot/SKILL.md": "34a5603fe1cf52867e4bf25e6f1fbe98281ae4d63185579464eeef167cd422c4",
     "skills/deploy-checklist/SKILL.md": "a120322ea71baf02f5c7da54736b90c2ea37017e5e2d6fbb408c134d12e7c995",
     "skills/docs-health/SKILL.md": "89e7d80173355b0b0531c1920952a9a40d0583f31d6f1b81d8fe72931899d696",
@@ -163,7 +163,8 @@
     "vendor/mattpocock/skills/productivity/writing-for-agents/SKILL-MECHANICS.md": "c768e6307c7c10728c401c213f2c4ba71c542127eeb7ad2956aabd15a0fa0059",
     "vendor/mattpocock/skills/productivity/writing-for-agents/SKILL.md": "54294712066a080f7da66df40921be7c33953074e642023c619b846030c26502",
     "vendor/mattpocock/skills/productivity/writing-for-agents/agents/openai.yaml": "eacb24b2a618cfb81dacb0416f4fdd75ddf3a8060f8ddb99aae1b1e301907e4b",
-    "workflow.py": "3aaebd7c80aa87741c0667351ffe36a179f2791d7f7ad653e5200e38d33acddc"
+    "windows.py": "0c12217726a7aef23f9cf5aec8bfe74a10f290be7761905a800aeeeedc355f7c",
+    "workflow.py": "e085cd7b90399ff2737bf1766200aec89f980e448beaa422cd19e2e7f73d74ca"
   },
   "name": "engineering-workflow",
   "release": "v0.11.0",

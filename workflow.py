@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime, timezone
 
 ROOT = Path(__file__).resolve().parent
@@ -24,8 +25,18 @@ END = "<!-- engineering-workflow:end -->"
 PLATFORMS = ("agy", "claude", "codex", "gemini")
 
 
+def patient(action, seconds=1.0):
+    """Do `action`; Windows refuses to open or replace a file while another process swaps or reads it, so try again there."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try: return action()
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() > deadline: raise
+            time.sleep(0.02)
+
+
 def read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
+    return json.loads(patient(lambda: Path(path).read_text(encoding="utf-8")))
 
 
 def encoded(value):
@@ -48,7 +59,7 @@ def write_atomic(path, content):
             shutil.copymode(path, temp)
         else:
             temp.chmod(0o644)
-        os.replace(temp, path)
+        patient(lambda: os.replace(temp, path), 5.0)
     finally:
         temp.unlink(missing_ok=True)
 
@@ -89,14 +100,14 @@ def managed_link(path, target, posix):
             and Path(path).read_text(encoding="utf-8", errors="replace").strip() == posix)
 
 
-def git(*args, cwd=None, timeout=20):
+def git(*args, cwd=None, timeout=60 if os.name == "nt" else 20):  # a busy Windows PC can take over 20 s to start one
     result = subprocess.run(["git", *args], cwd=cwd, encoding="utf-8", errors="replace",  # a file name can be any bytes
                             capture_output=True, timeout=timeout)
     return result.stdout.strip() if result.returncode == 0 else None
 
 
 def package_paths(root=ROOT):
-    for name in ("workflow.py", "reviews.py", "factory.py", "graphmap.py", "VERSION", "README.md", "SOURCES.md", "LICENSE"):
+    for name in ("workflow.py", "reviews.py", "factory.py", "windows.py", "graphmap.py", "VERSION", "README.md", "SOURCES.md", "LICENSE"):
         yield root / name
     for name in ("core", "adapters", "skills", "vendor"):
         for p in sorted((root / name).rglob("*")):
@@ -164,10 +175,16 @@ def verify(root=ROOT, expected=None):
     return lock
 
 
+PROJECTS = {}  # asked several times per command, and every git start costs a hook 0.2 s on Windows
+
+
 def find_project(path):
     path = Path(path).resolve()
-    top = git("rev-parse", "--show-toplevel", cwd=path)
-    return Path(top) if top else path
+    if path not in PROJECTS:
+        top = git("rev-parse", "--show-toplevel", cwd=path)
+        if not top: return path
+        PROJECTS[path] = Path(top)
+    return PROJECTS[path]
 
 
 def runtime_for(project):
@@ -607,17 +624,21 @@ SHELL_TOOLS = ("Bash", "exec_command", "shell_command", "run_shell_command", "ru
 def own_blocked_report(inp, ticket, project):
     """True only for the exact `factory.workflow_command("report", ticket, "blocked", ...)` string, with
     --reason X, --slowed-by X, --project <this worktree>, --detach, each at most once: what a capped worker may run."""
+    import factory
     commands = [inp[k] for k in ("command", "cmd", "CommandLine") if k in inp]
     if len(commands) != 1 or not isinstance(commands[0], str): return False
     command, home = commands[0], os.path.normpath(str(project))
     if any(not isinstance(inp[k], str) or os.path.normpath(inp[k]) != home for k in ("workdir", "cwd") if k in inp):
         return False
-    if any(c in command for c in ";&|`$<>()\n\r\\"): return False
+    start = factory.workflow_command("report", ticket, "blocked")
+    if not command.startswith(start): return False
+    # Our own paths may hold such characters (R&D, Program Files (x86)); shlex quotes them, checked below.
+    if any(c in command[len(start):].replace(shlex.quote(factory.slashed(project)), "") for c in ";&|`$<>()\n\r\\"): return False
     try: words = shlex.split(command)
     except ValueError: return False
     # Exact strings, canonical quoting: no planted interpreter or workflow.py, no glob/brace/tilde/whitespace tricks.
     if shlex.join(words) != command: return False
-    if words[:6] != [sys.executable, str(ROOT / "workflow.py"), "factory", "report", ticket, "blocked"]: return False
+    if words[:6] != shlex.split(start): return False
     seen, rest = set(), words[6:]
     while rest:
         flag = rest.pop(0)
@@ -774,6 +795,8 @@ def main():
     h = sub.add_parser("hook"); h.add_argument("--platform", choices=PLATFORMS, required=True)
     h.add_argument("--event", default="")
     a = p.parse_args()
+    if os.name == "nt":  # a pipe or log file gets the old code page there, and a gate can print anything
+        for stream in (sys.stdout, sys.stderr): stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         raw_hook = None
         if a.command in ("session", "doctor", "docs", "graph", "workspace", "goal", "hook", "project", "review", "factory"):
