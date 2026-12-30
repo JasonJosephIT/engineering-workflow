@@ -739,6 +739,25 @@ def starter_gate(checkout):
 
 # --- Tick steps -------------------------------------------------------------------
 
+def swap_files(checkout, old, new):
+    """Move a checkout's files and index from commit `old` to `new`; False, and nothing moved, when local changes are in
+    the way."""
+    git("update-index", "-q", "--refresh", cwd=checkout, timeout=300)  # read-tree trusts the index's file times
+    return git("read-tree", "-m", "-u", old, new, cwd=checkout, timeout=300) is not None
+
+
+def move_branch(checkout, branch, old, new):
+    """Move `branch` from `old` to `new` with the files of the checkout it is on: True when done, False when the branch
+    was not at `old`, None when local changes are in the way. The branch moves by name: git merge and git reset move
+    whatever is checked out, and an agent or a person can switch that at any moment, to main too."""
+    if not swap_files(checkout, old, new): return None
+    moved = git("update-ref", "-m", "factory", f"refs/heads/{branch}", new, old, cwd=checkout) is not None
+    if not (moved and git("branch", "--show-current", cwd=checkout) == branch):  # these files are not its branch's
+        staged = set(changed_paths(checkout, "--cached", "HEAD") or [])
+        if staged & set(changed_paths(checkout, old, new) or []): swap_files(checkout, new, old)  # else someone committed them
+    return moved
+
+
 @contextmanager
 def checkout_at(state, commit):
     """A throwaway checkout of `commit` in the state dir: nothing left in it reaches a branch. ValueError when
@@ -780,7 +799,9 @@ def climb_baseline(state, entry):
     try:
         command = current_climb(state)[0]
         # A climb requeued after a fix on the integration branch starts from that fix; a no-op otherwise.
-        git("merge", "--ff-only", state["integration_branch"], cwd=entry["worktree"], timeout=300)
+        own, tip = (git("rev-parse", f"refs/heads/{b}", cwd=entry["worktree"]) for b in (entry["branch"], state["integration_branch"]))
+        if own != tip and git("merge-base", "--is-ancestor", own, tip, cwd=entry["worktree"]) is not None:
+            move_branch(entry["worktree"], entry["branch"], own, tip)
     except (ValueError, subprocess.TimeoutExpired) as error:
         return str(error)
     score = measure(state, command, state["integration_branch"])
@@ -811,24 +832,19 @@ def climb_hold(state, entry):
             f"({'lower' if lower else 'higher'} is better)")
 
 
-def joined(cwd, head, base, message):
-    """The commit that has both: one of the two when it contains the other, else a merge commit; None when git cannot."""
+def joined(cwd, head, base, target, branch):
+    """(the commit that has both, None): one of the two when it contains the other, else a new merge commit; or (None, why
+    git cannot make one). It moves no branch and touches no files."""
     contains = lambda one, other: git("merge-base", "--is-ancestor", other, one, cwd=cwd) is not None
-    if contains(head, base): return head
-    if contains(base, head): return base
-    try: tree = git("merge-tree", "--write-tree", head, base, cwd=cwd, timeout=300)
-    except subprocess.TimeoutExpired: return None
-    return git("commit-tree", tree, "-p", head, "-p", base, "-m", message, cwd=cwd) if tree else None
-
-
-def join_problem(worktree, target):
-    """Why the join failed: git tries it in the worktree, and takes it back."""
-    try: merged = git("merge", "--no-edit", target, cwd=worktree, timeout=300)
-    except subprocess.TimeoutExpired: merged = None
-    if merged is not None: return "this git is too old to join branches safely: the factory needs git 2.38 or newer"
-    conflict = git("diff", "--name-only", "--diff-filter=U", cwd=worktree)
-    git("merge", "--abort", cwd=worktree)
-    return "merge conflict" if conflict else f"could not merge {target} into the ticket branch"
+    if contains(head, base): return head, None
+    if contains(base, head): return base, None
+    merge = subprocess.run(["git", "merge-tree", "--write-tree", head, base], cwd=cwd, encoding="utf-8", errors="replace",
+                           capture_output=True, timeout=300)
+    if merge.returncode == 1: return None, "merge conflict"
+    if merge.returncode == 129: return None, "the factory needs git 2.38 or newer"  # its usage text: the option is unknown
+    tip = merge.returncode == 0 and git("commit-tree", merge.stdout.strip(), "-p", head, "-p", base,
+                                        "-m", f"Merge branch '{target}' into {branch}", cwd=cwd)
+    return (tip, None) if tip else (None, f"could not merge {target} into the ticket branch")
 
 
 def gate_ticket(state, entry, persist):
@@ -837,23 +853,27 @@ def gate_ticket(state, entry, persist):
     cannot break the integration branch together. `checking` lists the commits it may start from: what the worker
     reported, or what a tick was checking when it died."""
     worktree, target = entry["worktree"], state["integration_branch"]
+    head = git("rev-parse", "HEAD", cwd=worktree)
+    if len(entry.get("checking") or []) == 2 and head == entry["checking"][0] and head != entry["checking"][1]:
+        if changed_paths(worktree, "--cached", entry["checking"][1]) == []:  # a tick died in this join, files first
+            swap_files(worktree, entry["checking"][1], head)
     if git("status", "--porcelain", cwd=worktree) != "":
         return "uncommitted changes in the worktree"
     if git("branch", "--show-current", cwd=worktree) != entry["branch"]:  # the gate would test a tree that never merges
         return f"worktree is not on {entry['branch']}"
-    head = git("rev-parse", "HEAD", cwd=worktree)
     if entry.get("checking") and head not in entry["checking"]: return MOVED
     entry["base"] = base = git("rev-parse", f"refs/heads/{target}", cwd=worktree)  # the merge lands on this commit or not at all
     # The factory makes the joined commit itself from those two; the worker's branch only moves forward to it. So a
     # commit or a reset of the worker's is never taken for the join.
-    entry["tip"] = tip = joined(worktree, head, base, f"Merge branch '{target}' into {entry['branch']}")
-    if tip is None: return join_problem(worktree, target)
-    entry["checking"] = [head, tip]
+    entry["tip"], problem = joined(worktree, head, base, target, entry["branch"])
+    if problem: return problem
+    entry["checking"] = [head, entry["tip"]]
     persist()  # should this tick die, the next one starts from these commits only
-    try: git("merge", "--ff-only", tip, cwd=worktree, timeout=300)
-    except subprocess.TimeoutExpired: pass
-    now_at = git("rev-parse", "HEAD", cwd=worktree)
-    if now_at != tip: return f"could not merge {target} into the ticket branch" if now_at == head else MOVED
+    if head != entry["tip"]:
+        moved = move_branch(worktree, entry["branch"], head, entry["tip"])
+        if moved is None: return f"could not merge {target} into the ticket branch"
+    if (git("rev-parse", "HEAD", cwd=worktree) != entry["tip"] or git("branch", "--show-current", cwd=worktree) != entry["branch"]):
+        return MOVED
     # the integration branch's script: the worker can rewrite the ticket branch's copy
     passed, output, waited, ran = queued_gate(state["state_dir"], entry["worktree"],
                                               Path(state["integration_checkout"]) / GATES)
@@ -990,8 +1010,8 @@ def in_the_way(checkout, base, made):
 
 def merge_ticket(state, entry, persist):
     """Merge into the integration branch; return a needs-you reason, or None when merged. The merge commit is made
-    first, with the checked commit's own tree; then the checkout's files move to it, then the branch, by name and only
-    from the commit it was checked against: whatever lands is what was checked, on that branch, or nothing."""
+    first, with the checked commit's own tree, and the branch is moved to it by name and only from the commit it was
+    checked against: whatever lands is what was checked, on that branch, or nothing."""
     checkout, target, base, tip = integration_checkout(state), state["integration_branch"], entry["base"], entry["tip"]
     if git("rev-parse", f"refs/heads/{entry['branch']}", cwd=checkout) != tip: return MOVED
     if tip == base: return None  # a ticket that changed nothing
@@ -1000,24 +1020,17 @@ def merge_ticket(state, entry, persist):
     made = git("commit-tree", f"{tip}^{{tree}}", "-p", base, "-p", tip, "-m", f"Merge branch '{entry['branch']}' into {target}",
                cwd=checkout)
     if made is None: return "could not make the merge commit"
-    files = lambda old, new: git("read-tree", "-m", "-u", old, new, cwd=checkout, timeout=300) is not None
     try:
         if paths := in_the_way(checkout, base, made):  # moving the files back would lose them
             return f"local changes in the integration checkout are in the way: {', '.join(paths[:3])}"
         entry["landing"] = made
         persist()  # how the next tick knows this merge, should this one die in it
-        git("update-index", "-q", "--refresh", cwd=checkout, timeout=300)  # read-tree trusts the index's file times
-        ready = files(base, made)
-        landed = ready and git("update-ref", "-m", f"factory: merge {entry['branch']}", f"refs/heads/{target}", made, base,
-                               cwd=checkout) is not None
-        # not landed, or someone switched the checkout meanwhile: these files are not its branch's
-        if ready and not (landed and git("branch", "--show-current", cwd=checkout) == target): files(made, base)
+        done = move_branch(checkout, target, base, made)
     except subprocess.TimeoutExpired:
         if merge_landed(state, entry): return None
         if entry.get("landing"): undo_landing(state, entry)
         return "merge timed out"
-    if landed: return None
-    return f"{target} moved during the gate" if ready else "merge conflict"
+    return None if done else "merge conflict" if done is None else f"{target} moved during the gate"
 
 
 def valid(state, ticket, entry):
@@ -1044,7 +1057,7 @@ def undo_landing(state, entry):
     merge, unlike = changed_paths(checkout, base, made), changed_paths(checkout, "--cached", made)
     if (merge and unlike is not None and not set(merge) & set(unlike) and git("branch", "--show-current", cwd=checkout) == target
             and git("rev-parse", f"refs/heads/{target}", cwd=checkout) == base):
-        git("read-tree", "-m", "-u", made, base, cwd=checkout, timeout=300)
+        swap_files(checkout, made, base)
 
 
 def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
@@ -1132,8 +1145,9 @@ def worker_brief(state, ticket, worktree, findings=None):
 def review_brief(state, entry):
     """The reviewer's prompt, pinned to the commit its worktree is at: the next feature may merge on top meanwhile."""
     worktree = entry["worktree"]
-    try:  # a requeued review sees the fixes; its branch is throwaway, so whatever the last reviewer left goes
-        tip = (git("reset", "--hard", state["integration_branch"], cwd=worktree, timeout=300) is not None
+    try:  # a requeued review sees the fixes; its branch is throwaway, so whatever the last reviewer left goes. By name:
+        # a reviewer that checked out main must not get main moved
+        tip = (git("checkout", "--force", "-B", entry["branch"], state["integration_branch"], cwd=worktree, timeout=300) is not None
                and git("rev-parse", "HEAD", cwd=worktree))
     except subprocess.TimeoutExpired: tip = None
     if not tip: raise ValueError(f"could not bring the review worktree to {state['integration_branch']}")

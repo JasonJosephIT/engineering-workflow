@@ -2026,7 +2026,7 @@ class FactoryTests(unittest.TestCase):
 import os, signal, subprocess, sys
 def git(*args, cwd=None): return subprocess.run([{shutil.which('git')!r}, *args], cwd=cwd, stdout=subprocess.DEVNULL if args != tuple(sys.argv[1:]) else None).returncode
 def crash(): os.kill(os.getppid(), 9); sys.exit(1)
-now = sys.argv[1:{1 + len(words)}] == {list(words)!r} and os.path.realpath(os.getcwd()) == {str(cwd)!r} and os.path.exists({str(self.base / 'armed')!r})
+now = sys.argv[1] in {words[0].split('|')!r} and sys.argv[2:{1 + len(words)}] == {list(words[1:])!r} and os.path.realpath(os.getcwd()) == {str(cwd)!r} and os.path.exists({str(self.base / 'armed')!r})
 if now: os.remove({str(self.base / 'armed')!r})
 if now and not {after}: {code}
 code = git(*sys.argv[1:])
@@ -2074,10 +2074,10 @@ sys.exit(code)
         self.cli('install', '--feature', 'demo'); self.cli('tick')
         (self.worktree / 'chat').mkdir(); self.build('chat/work.txt'); own = self.git('rev-parse', 'HEAD', cwd=self.worktree)
         (self.project / 'billing').mkdir(); self.advance_integration('billing/other.txt')
-        self.git_that(['merge'], self.worktree, f"git('reset', '-q', '--hard', {own!r})", after=True); self.armed()
+        self.git_that(['merge|update-ref'], self.worktree, f"git('reset', '-q', '--hard', {own!r})", after=True); self.armed()
         self.approve()
         self.assertFalse((self.base / 'armed').exists())
-        self.assertEqual(self.ledger()['01']['reason'], 'could not merge build/demo into the ticket branch')
+        self.assertEqual(self.ledger()['01']['reason'], 'the ticket branch moved while it was being checked')
         self.assertTrue((self.project / 'billing' / 'other.txt').exists())
 
     def test_a_commit_made_while_the_factory_joins_never_merges(self):
@@ -2086,13 +2086,45 @@ sys.exit(code)
             with self.subTest(after=after):
                 name = f'late-{after}.txt'
                 self.advance_integration(f'other-{after}.txt')
-                self.git_that(['merge'], self.worktree, f"open({name!r}, 'w').close(); git('add', {name!r}); git('commit', '-qm', 'late')", after)
+                self.git_that(['merge|update-ref'], self.worktree, f"open({name!r}, 'w').close(); git('add', {name!r}); git('commit', '-qm', 'late')", after)
                 self.armed()
                 self.approve() if after else self.cli('approve', '01', ok=False)
                 entry = self.ledger()['01']
                 self.assertEqual((entry['state'], entry['reason']), ('needs-you', 'the ticket branch moved while it was being checked'))
                 self.assertFalse((self.project / 'thing.txt').exists())
         self.cli('approve', '01')
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+
+    def test_a_worker_that_switches_to_main_never_gets_its_work_onto_main(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                if not conflict: self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+                self.git('branch', '-f', 'main', self.git('merge-base', 'build/demo', 'factory/demo-01'))
+                self.advance_integration('thing.txt' if conflict else 'other.txt')
+                before = self.git('rev-parse', 'main')
+                self.git_that(['merge|read-tree'], self.worktree, "git('checkout', '-q', 'main')"); self.armed()
+                self.cli('approve', '01', ok=False) if conflict else self.approve()
+                self.assertEqual((self.git('rev-parse', 'main'), self.ledger()['01']['state']), (before, 'needs-you'))
+                self.git('checkout', '-qf', 'factory/demo-01', cwd=self.worktree)
+        self.assertEqual(self.ledger()['01']['reason'], 'merge conflict')
+
+    def test_a_reviewer_that_switched_to_main_does_not_get_main_reset(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        tree, before = self.state_dir / 'worktrees' / 'demo-review', self.git('rev-parse', 'main')
+        self.cli('report', 'review', 'blocked', '--reason', 'x', project=tree)
+        self.git('checkout', '-q', 'main', cwd=tree); self.cli('requeue', 'review'); self.cli('tick')
+        self.assertEqual(self.ledger()['review']['state'], 'working')
+        self.assertEqual((self.git('rev-parse', 'main'), self.git('branch', '--show-current', cwd=tree)), (before, 'factory/demo-review'))
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=tree), self.git('rev-parse', 'build/demo'))
+
+    def test_the_factory_never_moves_whatever_branch_happens_to_be_checked_out(self):
+        source = (ROOT / 'factory.py').read_text(encoding='utf-8')
+        self.assertEqual([c for c in ('merge', 'reset', 'commit', 'pull', 'rebase', 'cherry-pick') if f'git("{c}"' in source], [])
+
+    def test_a_join_that_died_half_way_is_done_again(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.advance_integration()
+        self.git_that(['read-tree'], self.worktree, 'crash()', after=True); self.armed()
+        self.approve(ok=False); self.cli('tick')
         self.assertEqual(self.ledger()['01']['state'], 'merged')
 
     def test_a_crash_between_the_merge_and_its_ledger_entry_is_picked_up(self):
