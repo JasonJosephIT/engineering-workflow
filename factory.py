@@ -112,7 +112,7 @@ def worker_alive(handle):
 
 def stop_worker(handle):
     if is_ao(handle):
-        ao("session", "kill", handle[3:], reply=False)
+        ao("session", "kill", handle[3:], reply=False, timeout=300)  # the real one takes a minute
         return not worker_alive(handle)
     orca("terminal", "close", "--terminal", handle, check=False)  # reports ok:false even when it worked
     return not worker_alive(handle)
@@ -137,11 +137,11 @@ def ao_executable():
     return path
 
 
-def ao(*args, reply=True):
+def ao(*args, reply=True, timeout=120):
     """Run the ao CLI; its JSON reply when `reply`, else its text. Raises ValueError on failure."""
     env = {k: v for k, v in os.environ.items() if k not in AO_ENV_DROP}
     result = subprocess.run([ao_executable(), *args, *(["--json"] if reply else [])], text=True,
-                            capture_output=True, timeout=120, env=env)
+                            capture_output=True, timeout=timeout, env=env)
     if result.returncode != 0:
         raise ValueError(f"ao {' '.join(args[:2])} failed: {(result.stderr or result.stdout).strip() or 'no detail'}")
     if not reply: return result.stdout
@@ -340,16 +340,34 @@ def ping(state, message, out):
         out.append(f"ping not sent: {error}")
 
 
+LOCK_REASON = "factory: stopping its worker"
+
+
 def stop(entry, out):
-    """Stop the entry's worker; False when that cannot be confirmed. Commits on no branch are saved first, because AO
-    drops a clean worktree when its session ends; a worker whose commits cannot be saved is left running."""
-    try: keep_loose_commits(entry, out)
-    except ValueError as error:
+    """Stop the entry's worker; False when that cannot be confirmed. Its commits on no branch are saved before (when they
+    cannot be, it is left running) and once more after. AO deletes a clean worktree when its session ends, a locked one
+    too, but git keeps the record of a locked one, with its last commit."""
+    path, repo = entry.get("worktree"), None
+    try:
+        if path and Path(path).is_dir():
+            repo = git("rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path)
+            keep_loose_commits(repo, path, entry["branch"], out)
+            git("worktree", "lock", "--reason", LOCK_REASON, str(path), cwd=repo)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
         out.append(str(error))
         return False
-    except (OSError, subprocess.SubprocessError): return False
-    try: return not entry["worker_handle"] or stop_worker(entry["worker_handle"])
-    except (ValueError, OSError, subprocess.SubprocessError): return False  # what the adapter can raise
+    try: stopped = not entry["worker_handle"] or stop_worker(entry["worker_handle"])
+    except (ValueError, OSError, subprocess.SubprocessError): stopped = False  # what the adapter can raise
+    if repo:
+        try:
+            keep_loose_commits(repo, path, entry["branch"], out)
+            if worktree_record(repo, path).get("locked") == LOCK_REASON: git("worktree", "unlock", str(path), cwd=repo)
+            if not Path(path).exists(): git("worktree", "remove", "--force", str(path), cwd=repo)  # the record AO left
+        except ValueError as error:  # the lock stays, and with it the commit
+            out.append(f"{error}; git still has it: git worktree list")
+            stopped = False
+        except (OSError, subprocess.SubprocessError): stopped = False
+    return stopped
 
 
 def bypass_problem(handle):
@@ -1072,27 +1090,32 @@ def undo_landing(state, entry):
         swap_files(checkout, made, base)
 
 
-def keep_loose_commits(entry, out):
-    """Make a branch for commits on a detached HEAD, which would be lost with the worktree or a checkout. ValueError when
-    it cannot be made: then nothing may be removed."""
-    worktree, branch = entry.get("worktree"), entry.get("branch")
-    if not worktree or not Path(worktree).is_dir(): return
-    head = git("rev-parse", "HEAD", cwd=worktree)
-    if not head or git("branch", "--show-current", cwd=worktree) or git("for-each-ref", "--contains", head, "refs/heads", cwd=worktree):
-        return
+def worktree_record(repo, path):
+    """What git has on file for the worktree at `path`: HEAD, branch or detached, locked; {} when there is none."""
+    for block in (git("worktree", "list", "--porcelain", cwd=repo) or "").split("\n\n"):
+        record = dict((line.split(" ", 1) + [""])[:2] for line in block.splitlines())
+        if record.get("worktree") and Path(record["worktree"]).resolve() == Path(path).resolve(): return record
+    return {}
+
+
+def keep_loose_commits(repo, path, branch, out):
+    """Make a branch for commits on a worktree's detached HEAD, which would be lost with it or by a checkout. ValueError
+    when it cannot be made: then nothing may be removed."""
+    record = worktree_record(repo, path)
+    head = record.get("HEAD")
+    if "detached" not in record or git("for-each-ref", "--contains", head, "refs/heads", cwd=repo): return
     name = f"{branch}-left-{head[:10]}"
-    git("branch", name, head, cwd=worktree)
-    if git("rev-parse", f"refs/heads/{name}", cwd=worktree) != head: raise ValueError(f"could not save the commits on no branch as {name}")
+    git("branch", name, head, cwd=repo)
+    if git("rev-parse", f"refs/heads/{name}", cwd=repo) != head: raise ValueError(f"could not save the commits on no branch as {name}")
     out.append(f"commits of {branch} that were on no branch are kept on {name}")
 
 
 def clean_up(state, ticket, entry, out):
     """Stop a merged ticket's worker and remove its worktree, but never the only copy of work: commits on no branch get
-    one, the last look comes after the worker has stopped, and what is not safe to remove stays and is named."""
+    one (in stop), force is decided after the worker has stopped, and what is not safe to remove stays and is named."""
     review, checkout, tree = ticket == REVIEW, state["integration_checkout"], Path(entry["worktree"])
     try:
         if not stop(entry, out): raise ValueError(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
-        keep_loose_commits(entry, out)  # made while it was being stopped
         # a review's own branch is throwaway; anything its worktree holds on another branch is not
         force = review and tree.is_dir() and git("branch", "--show-current", cwd=tree) == entry["branch"]
         # without --force git keeps a worktree with changes: work a worker left after its report
@@ -1187,7 +1210,7 @@ def review_brief(state, entry, out):
         if on() != branch:  # what it holds of another branch is not throwaway
             if git("status", "--porcelain", cwd=worktree) != "":
                 raise ValueError(f"{worktree} is not on {branch} and has changes; commit or discard them, then requeue")
-            keep_loose_commits(entry, out)
+            keep_loose_commits(worktree, worktree, branch, out)
             git("checkout", "-q", branch, cwd=worktree, timeout=300)
         own, tip = (git("rev-parse", f"refs/heads/{name}", cwd=worktree) for name in (branch, state["integration_branch"]))
         ready = (on() == branch and tip and git("read-tree", "--reset", "-u", tip, cwd=worktree, timeout=300) is not None
