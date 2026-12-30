@@ -2,11 +2,13 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
+import graphlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -20,10 +22,15 @@ from workflow import encoded, find_project, git, read_json, write_atomic
 ROOT = Path(__file__).resolve().parent
 STATE = ".engineering-workflow-state"
 GATES = Path(".engineering-workflow") / "gates.sh"
+RULES = Path(".engineering-workflow") / "factory-rules.json"
+REVIEW_SCRIPT = Path(".engineering-workflow") / "review.sh"  # optional; skills/factory/review.sh is a starter
+TEST_GLOBS = ["tests/**", "test/**", "**/tests/**", "**/__tests__/**", "**/test_*", "**/*_test.*", "**/*.test.*",
+              "**/*.spec.*", "proofs/**"]
 PROTECTED = ("main", "master")
 BYPASS_REASON = ("Orca launched in bypass mode; remove it from Orca's Claude arguments "
                  "or reinstall with --allow-bypass")
 BYPASS_WORDS = ("dangerously-skip-permissions", "bypass permissions", "bypasspermissions")
+MOVED = "the ticket branch moved while it was being checked"  # a worker that kept going after its report
 LEFTOVER = "claim branch exists without a ledger entry"
 REQUEUABLE = ("needs-you", "capped", "interrupted")
 CARDS = {"working": "in-progress", **dict.fromkeys(REQUEUABLE, "in-review"), "merged": "completed"}
@@ -34,11 +41,16 @@ CLIMB = "climb"  # the ledger id of the feature's hill-climb, run after every ti
 REVIEW = "review"  # the ledger id of the feature's final review, run last; it merges nothing
 WORKTREES = (STATE, "factory", "worktrees")
 CONTROL_DIRS = {".engineering-workflow", ".claude", ".codex", ".agents", ".gemini"}
-CONTROL_FILES = {"CLAUDE.md", "AGENTS.md", "GEMINI.md", ".gitignore", ".gitattributes", ".gitmodules"}
+CONTROL_FILES = {"claude.md", "agents.md", "gemini.md", ".gitignore", ".gitattributes", ".gitmodules"}  # in lower case: macOS and Windows ignore it
+
+
+SUBMODULES = "--ignore-submodules=none"  # .gitmodules can tell git diff and git status to leave a submodule's changes out
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
 def save(path, value): write_atomic(path, encoded(value))
+def save_text(path, text): write_atomic(path, text.encode("utf-8", "replace"))
+def proof_file(state, ticket): return Path(state["state_dir"]) / "proofs" / f"{ticket}.txt"
 def workflow_command(*args): return shlex.join(map(str, (sys.executable, ROOT / "workflow.py", "factory", *args)))
 
 
@@ -103,7 +115,8 @@ def worker_alive(handle):
 
 def stop_worker(handle):
     if is_ao(handle):
-        ao("session", "kill", handle[3:], reply=False)
+        try: ao("session", "kill", handle[3:], reply=False, timeout=300)  # it cleans up a worktree too
+        except ValueError: pass  # one that has already ended cannot be killed; whether it lives is what counts
         return not worker_alive(handle)
     orca("terminal", "close", "--terminal", handle, check=False)  # reports ok:false even when it worked
     return not worker_alive(handle)
@@ -128,11 +141,11 @@ def ao_executable():
     return path
 
 
-def ao(*args, reply=True):
+def ao(*args, reply=True, timeout=120):
     """Run the ao CLI; its JSON reply when `reply`, else its text. Raises ValueError on failure."""
     env = {k: v for k, v in os.environ.items() if k not in AO_ENV_DROP}
     result = subprocess.run([ao_executable(), *args, *(["--json"] if reply else [])], text=True,
-                            capture_output=True, timeout=120, env=env)
+                            capture_output=True, timeout=timeout, env=env)
     if result.returncode != 0:
         raise ValueError(f"ao {' '.join(args[:2])} failed: {(result.stderr or result.stdout).strip() or 'no detail'}")
     if not reply: return result.stdout
@@ -294,12 +307,14 @@ def relay(state, message):
     ao_send(state["relay_handle"], message)
 
 
-def ao_attach(state, entry, ticket):
+def ao_attach(state, entry, ticket, out):
     """Give the entry a live AO session in a worktree on its claim branch, and mark that worktree.
     Reuses a live session, restores a dead one, spawns one when it has none; ValueError when it cannot."""
     handle = entry.get("worker_handle")
     if is_ao(handle):
-        if not ao_alive(handle): ao("session", "restore", handle[3:], reply=False)
+        if not ao_alive(handle):
+            settle(state, entry, out)
+            ao("session", "restore", handle[3:], reply=False)
     else:
         entry["worker_handle"] = ao_spawn(state, f"factory {state['feature']} {ticket}", entry["branch"])
     worktree = branch_worktree(state["integration_checkout"], entry["branch"])
@@ -331,10 +346,41 @@ def ping(state, message, out):
         out.append(f"ping not sent: {error}")
 
 
-def stop(entry):
-    """Stop the entry's worker; False when Orca cannot confirm it stopped."""
-    try: return not entry["worker_handle"] or stop_worker(entry["worker_handle"])
+LOCK_REASON = "factory: stopping its worker"
+
+
+def stop(state, entry, out):
+    """Stop the entry's worker; False when that cannot be confirmed. AO deletes a clean worktree when its session ends, a
+    locked one too, but git keeps the record of a locked one, with its last commit. So: save the commits on no branch,
+    lock, stop, settle. A worker whose worktree cannot be locked is left running; the lock stays until it has stopped."""
+    path, repo = entry.get("worktree"), state["integration_checkout"]
+    try:
+        if path:
+            keep_loose_commits(repo, path, entry["branch"], out)
+            git("worktree", "lock", "--reason", LOCK_REASON, str(path), cwd=repo)  # fails when it is locked already
+            record = worktree_record(repo, path)
+            if "locked" not in record and (record or Path(path).exists()): raise ValueError(f"could not lock {path}")
+    except (ValueError, OSError, subprocess.SubprocessError) as error:
+        out.append(str(error))
+        return False
+    try:
+        if entry["worker_handle"] and not stop_worker(entry["worker_handle"]): return False
     except (ValueError, OSError, subprocess.SubprocessError): return False  # what the adapter can raise
+    try:
+        if path: settle(state, entry, out)
+    except (ValueError, OSError, subprocess.SubprocessError) as error:  # the lock stays, and with it the commit
+        out.append(f"{error}; git still has it: git worktree list")
+        return False
+    return True
+
+
+def settle(state, entry, out):
+    """After its worker has stopped: save the commits on no branch, take the factory's lock off, and drop the record of a
+    folder that AO deleted, so that AO can make it again. Also for a stop that a dying tick left half done."""
+    path, repo = entry["worktree"], state["integration_checkout"]
+    keep_loose_commits(repo, path, entry["branch"], out)
+    if worktree_record(repo, path).get("locked") == LOCK_REASON: git("worktree", "unlock", str(path), cwd=repo)
+    if not Path(path).exists(): git("worktree", "remove", "--force", str(path), cwd=repo)
 
 
 def bypass_problem(handle):
@@ -443,14 +489,98 @@ def radius_of(fields):
     return radius if radius in ("low", "medium") else "high"
 
 
+def blockers(path, fields):
+    """The ticket ids in "Blocked by": NN or NN-slug, split by commas, with remarks in parentheses. None when the
+    line says anything else: a blocker that is dropped starts its ticket too early."""
+    whole = path.read_text(encoding="utf-8")
+    # the label: in bold or a heading, or before a colon, the end of its line or a ticket number; not in a sentence
+    text, lines = fields.get("Blocked by"), list(re.finditer(
+        r"(?im)^[\W_]*?(?:(?:#[ \t]*|[*_`])blocked[ \t_-]+by\b|blocked[ \t_-]+by(?:[\W_]*?(?::|$)|[^\w\n]+T?\d{2,4}\b))", whole))
+    if text is None: return None if lines else []  # a heading, a list under the line or another spelling
+    if len(lines) != 1: return None  # only the first line would count
+    below = "".join(whole[lines[0].end():].split("\n", 1)[1:])
+    if not re.match(r"[ \t]*(\n|$)|\**[A-Z][A-Za-z ]*:|#{1,6}[ \t]|---", below): return None  # the line goes on
+    ticket, bullet = r"[`\[(#T]*\d{2,4}\b", r"\s*(?:[-*+]|\d+[.)])[ \t]+"  # no list of tickets under it either
+    if re.match(bullet + ticket, below, re.I): return None
+    if re.match(rf"(?:{bullet}(?:\[[ x]\][ \t]+)?|\s*){ticket}[`\])]*[ \t]*(?:$|[,:;.-])", below, re.I | re.M): return None
+    if re.fullmatch(r"none\b\s*([(.;:\u2013\u2014-].*)?", text, re.I): return None if re.search(r"\bT?\d{2,4}\b", text, re.I) else []
+    entries = [re.fullmatch(r"\s*T?(\d{2,4})(-(?!T?\d+(-|$))[\w.-]+)?\s*", entry)
+               for entry in re.sub(r"\([^()]*\)", " ", text).strip().removesuffix(".").split(",")]
+    return [entry[1] for entry in entries] if all(entries) else None
+
+
 def tickets(checkout, feature):
+    """Every ticket file, in number order: NN-slug.md, or NNN-slug.md for a plan of 100 or more."""
     found = []
-    for path in sorted((Path(checkout) / ".scratch" / feature / "issues").glob("[0-9][0-9]-*.md")):
+    for path in (Path(checkout) / ".scratch" / feature / "issues").glob("[0-9]*.md"):
+        number = re.match(r"(\d{2,4})-", path.name)
+        if not number: continue
         fields = header_fields(path)
-        found.append({"id": path.name[:2], "path": path, "status": fields.get("Status", ""),
-                      "radius": radius_of(fields),
-                      "blocked_by": re.findall(r"(?:^|,)\s*(\d\d)\b", fields.get("Blocked by", ""))})
-    return found
+        found.append({"id": number[1], "path": path, "status": fields.get("Status", ""),
+                      "radius": radius_of(fields), "area": fields.get("Area"),
+                      "proof": fields.get("Proof", ""), "blocked_by": blockers(path, fields),
+                      "blocked_text": fields.get("Blocked by", "nothing on its line")})
+    return sorted(found, key=lambda t: (int(t["id"]), t["path"].name))
+
+
+def unreadable(ticket): return f"cannot read Blocked by: {ticket['blocked_text']} (wants one line: none, or numbers split by commas; no other line may start with blocked by NN)"
+
+
+def check_plan(checkout, feature):
+    """(waves of ticket ids that can run side by side, problems that would stall or misorder the build)."""
+    found, problems = tickets(checkout, feature), []
+    ids = [t["id"] for t in found]
+    for path in sorted((Path(checkout) / ".scratch" / feature / "issues").glob("*.md")):
+        if path not in [t["path"] for t in found] and "Status" in header_fields(path):  # a README is fine
+            problems.append(f"{path.name}: not named NN-slug.md, so never built")
+    numbers = [int(i) for i in ids]  # 01 and 001 are one number
+    problems += [f"{i}: more than one ticket has this number" for i in sorted(set(ids)) if numbers.count(int(i)) > 1]
+    for ticket in found:
+        if not ticket["status"]: problems.append(f"{ticket['id']}: no **Status:** line")
+        if ticket["blocked_by"] is None: problems.append(f"{ticket['id']}: {unreadable(ticket)}")
+        problems += [f"{ticket['id']}: blocked by {b}, which does not exist" for b in ticket["blocked_by"] or [] if b not in ids]
+    try: rules = factory_rules(checkout)
+    except ValueError as error: rules, problems = {}, [*problems, str(error)]
+    areas = rules.get("areas")
+    if rules.get("proof"): problems += [f"{t['id']}: **Proof:** needs `command` or none (reason)"
+                                        for t in found if proof_command(t) is None]
+    if areas: problems += [f"{t['id']}: **Area:** is {t['area']}, not one of {', '.join(sorted(areas))}"
+                           for t in found if t["area"] not in areas]
+    graph, waves = graphlib.TopologicalSorter({t["id"]: [b for b in t["blocked_by"] or [] if b in ids] for t in found}), []
+    try: graph.prepare()
+    except graphlib.CycleError as error: return [], [*problems, f"tickets block each other: {' -> '.join(error.args[1])}"]
+    while graph.is_active():
+        waves.append(sorted(graph.get_ready(), key=int))
+        graph.done(*waves[-1])
+    return waves, problems
+
+
+def proof_command(ticket):
+    """The command in **Proof:** `command`, "" for "none (reason)", or None when the ticket has neither."""
+    command = re.fullmatch(r"`([^`]+)`\s*(?:\([^`]*\))?|none\s*\(.+\)", ticket["proof"], re.I)
+    return (command[1] or "") if command else None
+
+
+def factory_rules(checkout):
+    """The repo's optional rules, read on the integration branch: areas (name -> the globs it owns), max_lines
+    (changed lines outside tests), proof (true: every ticket names one) and tests (globs). ValueError when
+    unusable: a typo must not turn a rule off."""
+    path = Path(checkout) / RULES
+    if not path.is_file(): return {}
+    globs = lambda v: isinstance(v, list) and bool(v) and all(isinstance(g, str) and g and g[0] not in "/:!" for g in v)
+    checks = {"areas": lambda v: isinstance(v, dict) and bool(v) and all(map(globs, v.values())),
+              "max_lines": lambda v: type(v) is int and v > 0, "tests": globs, "proof": lambda v: type(v) is bool}
+    try: rules = read_json(path)
+    except ValueError: rules = None
+    if not isinstance(rules, dict): raise ValueError(f"{RULES} is not a JSON object")
+    bad = [name for name, value in rules.items() if name not in checks or not checks[name](value)]
+    if bad: raise ValueError(f"{RULES}: cannot use {', '.join(sorted(bad))}")
+    return rules
+
+
+def refuse_bad_plan(checkout, feature):
+    problems = check_plan(checkout, feature)[1]
+    if problems: raise ValueError("The plan cannot be built as written:\n" + "\n".join(problems))
 
 
 def approved_climb(checkout, feature):
@@ -495,10 +625,10 @@ def ready_tickets(state, ledger):
     def merged(blocker):  # a blocker outside the ledger is a manual ticket: resolved/done counts
         return ledger[blocker]["state"] == "merged" if blocker in ledger else status.get(blocker) in ("resolved", "done")
 
-    def fresh(ticket):
-        return ticket["status"] == "ready-for-agent" and all(merged(b) for b in ticket["blocked_by"])
+    def wanted(ticket):
+        return ledger[ticket["id"]]["state"] == "ready" if ticket["id"] in ledger else ticket["status"] == "ready-for-agent"
 
-    return [t for t in found if (ledger[t["id"]]["state"] == "ready" if t["id"] in ledger else fresh(t))]
+    return [t for t in found if wanted(t) and t["blocked_by"] is not None and all(map(merged, t["blocked_by"]))]
 
 
 def move(entry, new_state, reason=None):
@@ -533,8 +663,9 @@ def card(state, ticket, entry, out):
     entry["card"] = [status, comment]
 
 
-def file_report(entry, result, reason, slowed_by):
-    entry["slowed_by"], entry["reported"] = slowed_by, result
+def file_report(entry, result, reason, slowed_by, tip=None):
+    """`tip` is the commit the worker reported on: only that one is checked, until the person says otherwise."""
+    entry["slowed_by"], entry["reported"], entry["checking"] = slowed_by, result, tip and [tip]
     if result == "approved": move(entry, "approved")
     else: move(entry, "needs-you", reason or "blocked")
 
@@ -549,7 +680,7 @@ def take_reports(directory, ledger):
     for path in paths:
         try:
             data, entry = read_regular(path), ledger.get(path.stem)
-            words = (data["result"], data.get("reason"), data.get("slowed_by"))
+            words = (data["result"], data.get("reason"), data.get("slowed_by"), data.get("tip"))
             if (entry and entry["state"] == "working" and words[0] in ("approved", "blocked")
                     and all(isinstance(w, (str, type(None))) for w in words)):
                 file_report(entry, *words)
@@ -577,7 +708,7 @@ def tick_lock(directory, wait=None):
 
 def run_bash(args, cwd, minutes):
     """Run bash in cwd, in its own process group; (stdout, stderr, exit code), killed after `minutes` (code None)."""
-    bash = subprocess.Popen(["bash", *args], cwd=cwd, text=True, stdout=subprocess.PIPE,
+    bash = subprocess.Popen(["bash", *args], cwd=cwd, encoding="utf-8", errors="replace", stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, start_new_session=True)
     try:
         return (*bash.communicate(timeout=minutes * 60), bash.returncode)
@@ -599,6 +730,12 @@ def run_metric(cwd, command, minutes):
     """Run a climb's metric command; (it exited 0, its stdout)."""
     stdout, _, code = run_bash(["-c", command], cwd, minutes)
     return code == 0, stdout
+
+
+def run_proof(cwd, command, minutes):
+    """Run a ticket's proof command; (its exit code or None for a timeout, its output)."""
+    stdout, stderr, code = run_bash(["-c", command], cwd, minutes)
+    return code, stdout + stderr
 
 
 def queued_gate(directory, cwd, script=None, run=run_gate):
@@ -641,18 +778,52 @@ def starter_gate(checkout):
 
 # --- Tick steps -------------------------------------------------------------------
 
+def swap_files(checkout, old, new):
+    """Move a checkout's files and index from commit `old` to `new`; False, and nothing moved, when local changes are in
+    the way."""
+    git("update-index", "-q", "--refresh", cwd=checkout, timeout=300)  # read-tree trusts the index's file times
+    return git("read-tree", "-m", "-u", old, new, cwd=checkout, timeout=300) is not None
+
+
+def set_branch(checkout, branch, old, new):
+    """Point `branch` at `new`, only from `old`. --no-deref: a branch made a symbolic ref to main must not move main."""
+    return git("update-ref", "--no-deref", "-m", "factory", f"refs/heads/{branch}", new, old, cwd=checkout) is not None
+
+
+def move_branch(checkout, branch, old, new):
+    """Move `branch` from `old` to `new` with the files of the checkout it is on: True when done, False when the branch
+    was not at `old`, None when local changes are in the way. The branch moves by name: git merge and git reset move
+    whatever is checked out, and an agent or a person can switch that at any moment, to main too."""
+    if not swap_files(checkout, old, new): return None
+    moved = set_branch(checkout, branch, old, new)
+    if not (moved and git("branch", "--show-current", cwd=checkout) == branch):  # these files are not its branch's
+        staged = set(changed_paths(checkout, "--cached", "HEAD") or [])
+        if staged & set(changed_paths(checkout, old, new) or []): swap_files(checkout, new, old)  # else someone committed them
+    return moved
+
+
+@contextmanager
+def checkout_at(state, commit):
+    """A throwaway checkout of `commit` in the state dir: nothing left in it reaches a branch. ValueError when
+    git cannot make it."""
+    checkout, tree = state["integration_checkout"], Path(state["state_dir"]) / "measure"
+    git("worktree", "remove", "--force", str(tree), cwd=checkout, timeout=300)  # left by a tick that died
+    shutil.rmtree(tree, ignore_errors=True)  # git leaves a folder it has no record of; add --force clears a stale record
+    if git("worktree", "add", "--force", "--detach", str(tree), commit, cwd=checkout, timeout=300) is None:
+        raise ValueError(f"could not check out {commit[:12]}")
+    try: yield tree
+    finally: git("worktree", "remove", "--force", str(tree), cwd=checkout, timeout=300)
+
+
 def measure(state, command, commit):
     """The climb's score at `commit`: the metric command run in a build slot, in a throwaway checkout (the worker
     can write its own tree and the ledger). The one number on the last line it prints; None when it fails,
     times out or prints anything else.
     ponytail: one run; repeat and take the median if a noisy metric holds good climbs (a hold costs one approve)."""
-    checkout, tree = state["integration_checkout"], Path(state["state_dir"]) / "measure"
     try:
-        git("worktree", "remove", "--force", str(tree), cwd=checkout, timeout=300)  # left by a tick that died
-        if git("worktree", "add", "--detach", str(tree), commit, cwd=checkout, timeout=300) is None: return None
-        ran, stdout, *_ = queued_gate(state["state_dir"], tree, command, run_metric)
-        git("worktree", "remove", "--force", str(tree), cwd=checkout, timeout=300)
-    except (OSError, subprocess.TimeoutExpired):
+        with checkout_at(state, commit) as tree:
+            ran, stdout, *_ = queued_gate(state["state_dir"], tree, command, run_metric)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     lines = stdout.strip().splitlines()
     numbers = re.findall(r"-?\d+(?:\.\d+)?", lines[-1]) if ran and lines else []
@@ -668,11 +839,14 @@ def current_climb(state):
 def climb_baseline(state, entry):
     """Before a climb's worker starts: check the factory can score it at the integration tip. A needs-you reason
     when the climb file or its command cannot; a requeue then tries again at the new tip."""
+    if git("branch", "--show-current", cwd=entry["worktree"]) != entry["branch"]: return f"worktree is not on {entry['branch']}"
     if "baseline" in entry: return None  # checked when this climb first started
     try:
         command = current_climb(state)[0]
         # A climb requeued after a fix on the integration branch starts from that fix; a no-op otherwise.
-        git("merge", "--ff-only", state["integration_branch"], cwd=entry["worktree"], timeout=300)
+        own, tip = (git("rev-parse", f"refs/heads/{b}", cwd=entry["worktree"]) for b in (entry["branch"], state["integration_branch"]))
+        if own != tip and git("merge-base", "--is-ancestor", own, tip, cwd=entry["worktree"]) is not None:
+            move_branch(entry["worktree"], entry["branch"], own, tip)
     except (ValueError, subprocess.TimeoutExpired) as error:
         return str(error)
     score = measure(state, command, state["integration_branch"])
@@ -681,53 +855,183 @@ def climb_baseline(state, entry):
     return None
 
 
+def changed_paths(checkout, *args):
+    """The paths a git diff names, exactly as they are (no quoting) and with both ends of a move; None when git fails."""
+    listed = git("diff", SUBMODULES, "--name-status", "-z", "--no-renames", *args, cwd=checkout)
+    return None if listed is None else listed.split("\0")[1::2]
+
+
 def climb_hold(state, entry):
     """A needs-you reason when the climb touched its harness, or the factory's own runs of the metric (where
     the climb branched off, then at its tip) show no gain; never the worker's word or the ledger's."""
     checkout, shown = state["integration_checkout"], lambda score: "no number" if score is None else f"{score:g}"
     try: command, lower, harness = current_climb(state)
     except ValueError as error: return str(error)
-    base = git("merge-base", state["integration_branch"], entry["branch"], cwd=checkout)
-    changed = git("diff", "--name-only", "--no-renames", base, entry["branch"], "--", *harness, cwd=checkout) if base and harness else ""
-    if not base or changed is None: return "could not compare the climb with the integration branch"
-    if changed: return f"climb changed its harness: {', '.join(changed.splitlines()[:3])}"
-    entry["baseline"], entry["final"] = before, after = measure(state, command, base), measure(state, command, entry["branch"])
+    base, tip = entry["base"], entry["tip"]
+    changed = changed_paths(checkout, base, tip, "--", *harness) if harness else []
+    if changed is None: return "could not compare the climb with the integration branch"
+    if changed: return f"climb changed its harness: {', '.join(changed[:3])}"
+    entry["baseline"], entry["final"] = before, after = measure(state, command, base), measure(state, command, tip)
     if None not in (before, after) and (after < before if lower else after > before): return None
     return (f"climb did not improve its metric: {shown(before)} -> {shown(after)} "
             f"({'lower' if lower else 'higher'} is better)")
 
 
-def gate_ticket(state, entry):
+def joined(cwd, head, base, target, branch):
+    """(the commit that has both, None): one of the two when it contains the other, else a new merge commit; or (None, why
+    git cannot make one). It moves no branch and touches no files."""
+    contains = lambda one, other: git("merge-base", "--is-ancestor", other, one, cwd=cwd) is not None
+    if contains(head, base): return head, None
+    if contains(base, head): return base, None
+    merge = subprocess.run(["git", "merge-tree", "--write-tree", head, base], cwd=cwd, encoding="utf-8", errors="replace",
+                           capture_output=True, timeout=300)
+    if merge.returncode == 1: return None, "merge conflict"
+    if merge.returncode == 129: return None, "the factory needs git 2.38 or newer"  # its usage text: the option is unknown
+    tip = merge.returncode == 0 and git("commit-tree", merge.stdout.strip(), "-p", head, "-p", base,
+                                        "-m", f"Merge branch '{target}' into {branch}", cwd=cwd)
+    return (tip, None) if tip else (None, f"could not merge {target} into the ticket branch")
+
+
+def gate_ticket(state, entry, persist):
     """Return a needs-you reason, or None when the ticket branch, brought up to the integration tip, is clean
     and passes its gate. The tree that is gated is then the tree that merges: tickets that each pass alone
-    cannot break the integration branch together."""
+    cannot break the integration branch together. `checking` lists the commits it may start from: what the worker
+    reported, or what a tick was checking when it died."""
     worktree, target = entry["worktree"], state["integration_branch"]
-    if git("status", "--porcelain", cwd=worktree) != "":
+    head = git("rev-parse", "HEAD", cwd=worktree)
+    if len(entry.get("checking") or []) == 2 and head == entry["checking"][0] and head != entry["checking"][1]:
+        if changed_paths(worktree, "--cached", entry["checking"][1]) == []:  # a tick died in this join, files first
+            swap_files(worktree, entry["checking"][1], head)
+    if git("status", SUBMODULES, "--porcelain", cwd=worktree) != "":
         return "uncommitted changes in the worktree"
     if git("branch", "--show-current", cwd=worktree) != entry["branch"]:  # the gate would test a tree that never merges
         return f"worktree is not on {entry['branch']}"
-    try: joined = git("merge", "--no-edit", target, cwd=worktree, timeout=300)
-    except subprocess.TimeoutExpired: joined = None
-    if joined is None:  # the conflict merge_ticket would hit, found before the gate is paid for
-        conflict = git("diff", "--name-only", "--diff-filter=U", cwd=worktree)
-        git("merge", "--abort", cwd=worktree)
-        return "merge conflict" if conflict else f"could not merge {target} into the ticket branch"
+    if entry.get("checking") and head not in entry["checking"]: return MOVED
+    entry["base"] = base = git("rev-parse", f"refs/heads/{target}", cwd=worktree)  # the merge lands on this commit or not at all
+    # The factory makes the joined commit itself from those two; the worker's branch only moves forward to it. So a
+    # commit or a reset of the worker's is never taken for the join.
+    entry["tip"], problem = joined(worktree, head, base, target, entry["branch"])
+    if problem: return problem
+    entry["checking"] = [head, entry["tip"]]
+    persist()  # should this tick die, the next one starts from these commits only
+    if head != entry["tip"]:
+        moved = move_branch(worktree, entry["branch"], head, entry["tip"])
+        if moved is None: return f"could not merge {target} into the ticket branch"
+    if (git("rev-parse", "HEAD", cwd=worktree) != entry["tip"] or git("branch", "--show-current", cwd=worktree) != entry["branch"]):
+        return MOVED
     # the integration branch's script: the worker can rewrite the ticket branch's copy
     passed, output, waited, ran = queued_gate(state["state_dir"], entry["worktree"],
                                               Path(state["integration_checkout"]) / GATES)
     record_gate(entry, waited, ran)
-    if passed: return None
+    if passed:  # the gate ran in the worker's own tree: it vouches for the commit only if the tree still is that commit
+        if git("rev-parse", "HEAD", cwd=worktree) != entry["tip"]: return MOVED
+        changed = git("status", SUBMODULES, "--porcelain", cwd=worktree)
+        if changed is None: return "could not check the worktree after its gate"
+        return f"files changed while the gate ran: {', '.join(row[2:].strip() for row in changed.splitlines()[:3])}" if changed else None
     return "gate timed out on the ticket branch" if "GATES: FAIL timeout" in output else "gates failed on the ticket branch"
 
 
 def control_files(state, entry):
     """A needs-you reason when the ticket changes files that steer the factory or later agents, else None."""
-    changed = git("diff", "--name-only", f"{state['integration_branch']}...{entry['branch']}",
-                  cwd=state["integration_checkout"])
+    changed = changed_paths(state["integration_checkout"], entry["base"], entry["tip"])
     if changed is None: return "could not list the ticket's changes"
-    hits = [p for p in changed.splitlines() if CONTROL_DIRS & set(Path(p).parts) or Path(p).name in CONTROL_FILES
-            or p.startswith(f".scratch/{state['feature']}/")]
+    hits = [p for p in changed if CONTROL_DIRS & set(p.lower().split("/")) or p.lower().split("/")[-1] in CONTROL_FILES
+            or p.lower().startswith(".scratch/")]  # every feature's tickets: a queued one is built from them later
     return f"changes workflow control files: {', '.join(hits[:3])}" if hits else None
+
+
+def slice_hold(state, ticket, entry):
+    """A needs-you reason when the ticket changes files its area does not own, or more lines than a person can
+    review, else None. Approving it is the exception: asking first, instead of editing next door."""
+    checkout, span = state["integration_checkout"], (entry["base"], entry["tip"])
+    but = lambda globs: [":(top)", *(f":(top,exclude,glob){g}" for g in globs)]
+    try: rules = factory_rules(checkout)
+    except ValueError as error: return str(error)
+    if rules.get("areas"):
+        owned = rules["areas"].get(ticket["area"])
+        if not owned: return f"ticket names no known area: {ticket['area']}"
+        outside = changed_paths(checkout, *span, "--", *but(owned))
+        if outside is None: return "could not list the ticket's changes"
+        if outside: return f"changes files outside its area {ticket['area']}: {', '.join(outside[:3])}"
+    if rules.get("max_lines"):
+        rows = git("diff", SUBMODULES, "--numstat", "--no-renames", *span, "--", *but(rules.get("tests", TEST_GLOBS)), cwd=checkout)
+        if rows is None: return "could not count the ticket's changes"
+        rows = [row.split("\t") for row in rows.splitlines()]
+        binary = [name for added, _, name in rows if added == "-"]
+        if binary: return f"cannot count the lines of a binary file: {', '.join(binary[:3])}"
+        lines = sum(int(added) + int(removed) for added, removed, _ in rows)
+        if lines > rules["max_lines"]: return f"{lines} changed lines outside tests, limit {rules['max_lines']}: split it"
+    return None
+
+
+def proof_hold(state, ticket, entry):
+    """A needs-you reason unless the ticket's proof fails without the change and passes with it, else None. The
+    factory runs both itself: the old code with the ticket's tests, then the commit that will merge.
+    Both outputs are kept in proofs/<ticket>.txt for the reviewer and the person."""
+    checkout, tip = state["integration_checkout"], entry["tip"]
+    try: rules = factory_rules(checkout)
+    except ValueError as error: return str(error)
+    if not rules.get("proof"): return None
+    command = proof_command(ticket)
+    if command is None: return "ticket names no proof command"
+    if not command: return None
+    base, kept = entry["base"], []
+    def run(commit, tests=()):
+        with checkout_at(state, commit) as tree:
+            for change, files in tests:
+                if files and git("--literal-pathspecs", *change, "--", *files, cwd=tree) is None:
+                    raise ValueError("could not add the tests")
+            code, output, *_ = queued_gate(state["state_dir"], tree, command, run_proof)
+        kept.append(f"$ {command}\n# {commit}{' plus the tests of ' + tip if tests else ''}\n{output[-4000:]}\n# exit {code}\n")
+        save_text(proof_file(state, ticket["id"]), "\n".join(kept))
+        if code in (None, 126, 127): raise ValueError(f"proof {'timed out' if code is None else 'could not run'}")
+        return code
+    try:
+        globs = [f":(top,glob){g}" for g in rules.get("tests", TEST_GLOBS)]
+        written, deleted = (changed_paths(checkout, f"--diff-filter={kind}", base, tip, "--", *globs) for kind in "dD")
+        if written is None or deleted is None: return "could not list the ticket's tests"
+        # the same tests on both sides: a failing one that the ticket deletes proves nothing
+        tests = [(("checkout", tip), written), (("rm", "-q"), deleted)]
+        if run(base, tests) == 0: return "proof already passes without the change"
+        return None if run(tip) == 0 else "proof fails with the change"
+    except (OSError, ValueError, subprocess.TimeoutExpired) as error: return str(error)
+
+
+def ticket_named(state, name):
+    """A ticket (or the climb) as the integration branch has it, the only copy to trust, or None."""
+    if name == CLIMB: return climb_ticket(state)
+    return next((t for t in tickets(integration_checkout(state), state["feature"]) if t["id"] == name), None)
+
+
+def review_ticket(state, name, entry):
+    """(needs-you reason or None, whether it is findings a worker can fix). The factory starts the reviewer itself,
+    from the integration branch's review.sh, in a throwaway checkout of the exact commit about to merge: it wrote
+    none of the code, and a fix always comes back here as a new commit. The last line must be REVIEW: PASS <code>
+    (or FAIL). The code is made now, after the ticket's commands ran, so neither the change nor its proof can print it.
+    The answer is kept in reviews/ with the factory's own last line, so a refusal also outlives a crash.
+    ponytail: runs under the tick lock like the gate; review outside it if waiting reviews ever cap the merge rate."""
+    checkout, tip, found = state["integration_checkout"], entry["tip"], ticket_named(state, name)
+    script = Path(checkout) / REVIEW_SCRIPT
+    if not script.is_file(): return None, False
+    kept, refusal = Path(state["state_dir"]) / "reviews" / f"{name}-{tip}.md", f"factory: refused {tip}"
+    if tip == entry.get("refused"):  # asking again until a reviewer says yes is not a fix
+        return f"nothing changed since the review refused it: {entry.get('findings')}", False
+    if not (kept.is_file() and kept.read_text(encoding="utf-8").rstrip().endswith(refusal)):
+        code = secrets.token_hex(8)
+        try:
+            if not found: raise ValueError("no ticket file")
+            with checkout_at(state, tip) as tree:
+                stdout, stderr, status = run_bash([str(script), str(found["path"]), entry["base"], tip,
+                                                   str(proof_file(state, name)), code], tree, state["max_minutes"])
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error: return f"review could not run: {error}", False
+        last = (stdout.strip().splitlines() or [""])[-1].strip()
+        verdict = {f"REVIEW: PASS {code}": "passed", f"REVIEW: FAIL {code}": "refused"}.get(last, "no verdict on")
+        if verdict == "passed" and status != 0: verdict = "no verdict on"
+        save_text(kept, f"{stdout}{stderr}\nfactory: {verdict} {tip}\n")
+        if verdict == "passed": return None, False
+        if verdict != "refused": return f"review gave no verdict: {kept}", False
+    entry.update(refused=tip, findings=str(kept))
+    return f"review found problems: {kept}", True
 
 
 def integration_checkout(state):
@@ -738,20 +1042,52 @@ def integration_checkout(state):
     return checkout
 
 
-def merge_ticket(state, entry):
-    """Merge into the integration branch; return a needs-you reason, or None when merged."""
-    checkout = integration_checkout(state)
-    if git("merge-base", "--is-ancestor", state["integration_branch"], entry["branch"], cwd=checkout) is None:
-        return f"{state['integration_branch']} moved during the gate"  # approve or requeue gates the new tip
+def in_the_way(checkout, base, made, kinds="12u?!"):
+    """The merge's files that have local changes (staged or not) or an untracked or ignored file in their place in the
+    checkout: one of that name, a folder with files where a file goes, or a file where a folder goes.
+    `kinds`: the rows of git status that count; "?!" for untracked and ignored files only."""
+    changed = changed_paths(checkout, base, made)
+    rows = git("status", SUBMODULES, "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal", "--ignored",
+               cwd=checkout, timeout=300)
+    if changed is None or rows is None: return ["git could not list them"]
+    # "? path", "! path", or fields and then the path; a folder of untracked files is one row that ends in /
+    # in lower case: macOS and Windows ignore it
+    local = {(row[2:] if row[0] in "?!" else row.split(" ", 10 if row[0] == "u" else 8)[-1]).lower()
+             for row in rows.split("\0") if row and row[0] in kinds}
+
+    def taken(path):
+        name, above = path.lower(), [parent.as_posix() for parent in PurePosixPath(path).parents][:-1]
+        if name in local or any(p.startswith(name + "/") for p in local) or any(p.lower() in local for p in above): return True
+        if not any(p.lower() + "/" in local for p in above): return False
+        # inside a folder of untracked files: only what really is there counts
+        return os.path.lexists(Path(checkout) / path) or any(
+            os.path.lexists(there := Path(checkout) / p) and (there.is_symlink() or not there.is_dir()) for p in above)
+    return [p for p in changed if taken(p)]
+
+
+def merge_ticket(state, entry, persist):
+    """Merge into the integration branch; return a needs-you reason, or None when merged. The merge commit is made
+    first, with the checked commit's own tree, and the branch is moved to it by name and only from the commit it was
+    checked against: whatever lands is what was checked, on that branch, or nothing."""
+    checkout, target, base, tip = integration_checkout(state), state["integration_branch"], entry["base"], entry["tip"]
+    if git("rev-parse", f"refs/heads/{entry['branch']}", cwd=checkout) != tip: return MOVED
+    if tip == base: return None  # a ticket that changed nothing
+    if git("rev-parse", f"refs/heads/{target}", cwd=checkout) != base:
+        return f"{target} moved during the gate"  # approve or requeue gates the new tip
+    made = git("commit-tree", f"{tip}^{{tree}}", "-p", base, "-p", tip, "-m", f"Merge branch '{entry['branch']}' into {target}",
+               cwd=checkout)
+    if made is None: return "could not make the merge commit"
     try:
-        merged = git("merge", "--no-ff", "--no-edit", entry["branch"], cwd=checkout, timeout=300)
+        if paths := in_the_way(checkout, base, made):  # moving the files back would lose them
+            return f"local changes in the integration checkout are in the way: {', '.join(paths[:3])}"
+        entry["landing"] = made
+        persist()  # how the next tick knows this merge, should this one die in it
+        done = move_branch(checkout, target, base, made)
     except subprocess.TimeoutExpired:
-        git("merge", "--abort", cwd=checkout)
+        if merge_landed(state, entry): return None
+        if entry.get("landing"): undo_landing(state, entry)
         return "merge timed out"
-    if merged is None:
-        git("merge", "--abort", cwd=checkout)
-        return "merge conflict"
-    return None
+    return None if done else "merge conflict" if done is None else f"{target} moved during the gate"
 
 
 def valid(state, ticket, entry):
@@ -765,23 +1101,93 @@ def valid(state, ticket, entry):
     return worktree == Path(new_entry(state, ticket, "", "")["worktree"]).resolve()
 
 
-def land(state, ticket, entry, out, hold=None):
-    """Gate, then merge; a failure or a reason from `hold()` leaves the ticket in needs-you. Returns True when merged."""
+def merge_landed(state, entry):
+    """The merge a tick died in is on the integration branch, whatever the worker's branch did since."""
+    return bool(entry.get("landing")) and git("merge-base", "--is-ancestor", entry["landing"],
+        f"refs/heads/{state['integration_branch']}", cwd=state["integration_checkout"]) is not None
+
+
+def undo_landing(state, entry):
+    """Forget a merge that died before its branch moved, and take back the files it had staged: the merge started only
+    because nobody had changes there. Left alone, for the next merge to name, when the branch or the checkout has moved on,
+    the files differ, or files that git does not track are there now."""
+    checkout, target, base, made = state["integration_checkout"], state["integration_branch"], entry["base"], entry.pop("landing")
+    merge, unlike = changed_paths(checkout, base, made), changed_paths(checkout, "--cached", made)
+    if (merge and unlike is not None and not set(merge) & set(unlike) and git("branch", "--show-current", cwd=checkout) == target
+            and git("rev-parse", f"refs/heads/{target}", cwd=checkout) == base and not in_the_way(checkout, base, made, "?!")):
+        swap_files(checkout, made, base)
+
+
+def worktree_record(repo, path):
+    """What git has on file for the worktree at `path`: HEAD, branch or detached, locked; {} when there is none.
+    ValueError when git cannot say."""
+    listed = git("worktree", "list", "--porcelain", cwd=repo)
+    if listed is None: raise ValueError("git could not list the worktrees")
+    for block in listed.split("\n\n"):
+        record = dict((line.split(" ", 1) + [""])[:2] for line in block.splitlines())
+        if record.get("worktree") and Path(record["worktree"]).resolve() == Path(path).resolve(): return record
+    return {}
+
+
+def keep_loose_commits(repo, path, branch, out):
+    """Make a branch for commits on a worktree's detached HEAD, which would be lost with it or by a checkout. ValueError
+    when it cannot be made: then nothing may be removed."""
+    record = worktree_record(repo, path)
+    head = record.get("HEAD")
+    if "detached" not in record or git("for-each-ref", "--contains", head, "refs/heads", cwd=repo): return
+    name = f"{branch}-left-{head[:10]}"
+    git("branch", name, head, cwd=repo)
+    if git("rev-parse", f"refs/heads/{name}", cwd=repo) != head: raise ValueError(f"could not save the commits on no branch as {name}")
+    out.append(f"commits of {branch} that were on no branch are kept on {name}")
+
+
+def clean_up(state, ticket, entry, out):
+    """Stop a merged ticket's worker and remove its worktree, but never the only copy of work: commits on no branch get
+    one (in stop), force is decided after the worker has stopped, and what is not safe to remove stays and is named."""
+    review, checkout, tree = ticket == REVIEW, state["integration_checkout"], Path(entry["worktree"])
+    try:
+        if not stop(state, entry, out): raise ValueError(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        # a review's own branch is throwaway; anything its worktree holds on another branch is not
+        force = review and tree.is_dir() and git("branch", "--show-current", cwd=tree) == entry["branch"]
+        # without --force git keeps a worktree with changes: work a worker left after its report
+        if git("worktree", "remove", *(["--force"] if force else []), str(tree), cwd=checkout, timeout=300) is None and tree.exists():
+            raise ValueError("it has changes that did not merge")
+    except (ValueError, subprocess.TimeoutExpired) as error:
+        out.append(f"worktree for {ticket} kept: {error}: {tree}")
+        return
+    if state.get("runner") == "ao" or review:  # merged work lives on the integration branch; drop the local claim branch
+        git("branch", "-D" if review else "-d", entry["branch"], cwd=checkout)
+
+
+def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
+    """Gate, review, then merge; a failure or a reason from `hold()` leaves the ticket in needs-you, except that
+    the first review with findings sends it back to its worker once. `accepted` is a refused commit whose findings
+    the person accepts: it merges without another review only as that very commit, so not once newer work had to be
+    joined into it. Returns True when merged."""
     review = ticket == REVIEW  # nothing to gate or merge: its findings are a file in the state dir
-    reason = ((None if valid(state, ticket, entry) else "ledger entry failed validation")
-              or (None if review else gate_ticket(state, entry) or (hold and hold()) or merge_ticket(state, entry)))
+    reason, fixable = None if valid(state, ticket, entry) else "ledger entry failed validation", False
+    persist = lambda: save(Path(state["state_dir"]) / "ledger.json", ledger)
+    if not reason and not review and not merge_landed(state, entry):
+        if entry.get("landing"): undo_landing(state, entry)
+        reason = (None if Path(entry["worktree"]).is_dir() else "worktree missing") or gate_ticket(state, entry, persist) or (hold and hold())
+        if not reason and accepted != entry["tip"]: reason, fixable = review_ticket(state, ticket, entry)
+        reason = reason or merge_ticket(state, entry, persist)
+    for key in ("checking", "landing"): entry.pop(key, None)  # settled, one way or the other
+    if fixable and not entry.get("review_rounds"):
+        entry["review_rounds"] = 1
+        move(entry, "ready", reason)  # the next start relaunches the worker with the findings
+        out.append(f"{ticket} back to its worker: {reason}")
+        return False
     if reason:
         move(entry, "needs-you", reason)
         out.append(f"{ticket} needs you: {reason}")
         return False
     move(entry, "merged")
+    persist()  # before the cleanup: an "approved" entry without its worktree could never be checked again
+    if not review and git("rev-parse", f"refs/heads/{entry['branch']}", cwd=state["integration_checkout"]) != entry["tip"]:
+        out.append(f"{ticket}: later commits on {entry['branch']} did not merge; the branch is kept")
     card(state, ticket, entry, out)  # before the worktree, and with it the Orca card, goes away
-    if state.get("runner") == "ao" and not stop(entry):
-        out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
-    try: git("worktree", "remove", "--force", entry["worktree"], cwd=state["integration_checkout"], timeout=300)
-    except subprocess.TimeoutExpired: out.append(f"worktree for {ticket} not removed: git timed out")
-    if state.get("runner") == "ao" or review:  # merged work lives on the integration branch; drop the local claim branch
-        git("branch", "-D" if review else "-d", entry["branch"], cwd=state["integration_checkout"])
+    clean_up(state, ticket, entry, out)
     out.append(f"final review done: {review_file(state)}" if review else f"merged {ticket} into {state['integration_branch']}")
     if state.get("ping_merges") and not review:  # a queued feature: the person asked to hear about each ticket it builds
         ping(state, f"BUILT: {state['feature']} {ticket} merged into {state['integration_branch']}", out)
@@ -790,36 +1196,58 @@ def land(state, ticket, entry, out, hold=None):
 
 def merge_approved(state, ledger, out):
     for ticket, entry in ledger.items():
-        if entry["state"] == "approved" and ticket == REVIEW:  # the reviewer found nothing that needs the person
-            if land(state, ticket, entry, out):
-                ping(state, f"BUILT: final review of {state['feature']} is in, nothing needs you: {review_file(state)}", out)
-        elif entry["state"] == "approved":
-            # ticket files are only trustworthy on the integration branch
-            found = (climb_ticket(state) if ticket == CLIMB
-                     else next((t for t in tickets(integration_checkout(state), state["feature"]) if t["id"] == ticket), None))
-            radius = found["radius"] if found else "high"
-            land(state, ticket, entry, out, lambda: (  # run once the entry is validated and its gate has passed
-                control_files(state, entry) or (climb_hold(state, entry) if ticket == CLIMB else None)
-                or ("high blast radius: waiting for approval" if radius == "high" else None)))
+        if entry["state"] != "approved" and not entry.get("landing"): continue
+        try:
+            if entry["state"] == "approved" or merge_landed(state, entry): merge_one(state, ledger, ticket, entry, out)
+            else:  # the person's approval died before it landed
+                undo_landing(state, entry)
+                entry.pop("checking", None)
+                out.append(f"{ticket}: the last merge was interrupted; approve it again")
+        except (OSError, subprocess.SubprocessError) as error:  # one ticket never stops the tick for the others
+            out.append(f"{ticket}: {error}")
+            if entry["state"] == "approved":
+                for key in ("checking", "landing"): entry.pop(key, None)
+                move(entry, "needs-you", f"could not be checked: {error}")
 
 
-def worker_brief(state, ticket, worktree):
+def merge_one(state, ledger, ticket, entry, out):
+    if ticket == REVIEW:  # the reviewer found nothing that needs the person
+        if land(state, ledger, ticket, entry, out):
+            ping(state, f"BUILT: final review of {state['feature']} is in, nothing needs you: {review_file(state)}", out)
+        return
+    found = ticket_named(state, ticket)
+    radius = found["radius"] if found else "high"
+    land(state, ledger, ticket, entry, out, lambda: (  # run once the entry is validated and its gate has passed
+        control_files(state, entry)
+        or (climb_hold(state, entry) if ticket == CLIMB else found and (slice_hold(state, found, entry) or proof_hold(state, found, entry)))
+        or ("high blast radius: waiting for approval" if radius == "high" else None)))
+
+
+def worker_brief(state, ticket, worktree, findings=None):
     path = Path(worktree) / Path(ticket["path"]).relative_to(state["integration_checkout"])
     kind = ("climb brief). Climb file" if ticket["id"] == CLIMB else "worker brief). Ticket")
     return (f"Use the aew-factory skill ({kind}: {path}. Ticket id: {ticket['id']}. "
             f"Gate: {workflow_command('gate', '--ticket', ticket['id'], '--project', worktree)}. "
             f"Report: {workflow_command('report', ticket['id'], 'approved', '--detach', '--project', worktree)}"
-            f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", if stuck).')
+            f' --slowed-by "<one line>" (blocked instead of approved, plus --reason "<one line>", if stuck).'
+            + (f" An independent review refused your last commit: fix what {findings} lists, nothing else." if findings else ""))
 
 
-def review_brief(state, entry):
+def review_brief(state, entry, out):
     """The reviewer's prompt, pinned to the commit its worktree is at: the next feature may merge on top meanwhile."""
     worktree = entry["worktree"]
-    try:  # a requeued review sees the fixes; its branch is throwaway, so whatever the last reviewer left goes
-        tip = (git("reset", "--hard", state["integration_branch"], cwd=worktree, timeout=300) is not None
-               and git("rev-parse", "HEAD", cwd=worktree))
-    except subprocess.TimeoutExpired: tip = None
-    if not tip: raise ValueError(f"could not bring the review worktree to {state['integration_branch']}")
+    branch, on = entry["branch"], lambda: git("branch", "--show-current", cwd=worktree)
+    try:  # a requeued review sees the fixes; its branch is throwaway, so whatever the last reviewer left on it goes
+        if on() != branch:  # what it holds of another branch is not throwaway
+            if git("status", SUBMODULES, "--porcelain", cwd=worktree) != "":
+                raise ValueError(f"{worktree} is not on {branch} and has changes; commit or discard them, then requeue")
+            keep_loose_commits(worktree, worktree, branch, out)
+            git("checkout", "-q", branch, cwd=worktree, timeout=300)
+        own, tip = (git("rev-parse", f"refs/heads/{name}", cwd=worktree) for name in (branch, state["integration_branch"]))
+        ready = (on() == branch and tip and git("read-tree", "--reset", "-u", tip, cwd=worktree, timeout=300) is not None
+                 and set_branch(worktree, branch, own, tip))
+    except subprocess.TimeoutExpired: ready = False
+    if not ready: raise ValueError(f"could not bring the review worktree to {state['integration_branch']}")
     return (f"Use the aew-factory skill (final review brief) for {state['feature']} on {state['integration_branch']} "
             f"up to commit {tip}; write findings to {review_file(state)}. "
             f"Gate: {workflow_command('gate', '--ticket', REVIEW, '--project', worktree)}. "
@@ -870,7 +1298,7 @@ def claim(state, ledger, ticket):
 
 def refuse(state, ticket, entry, reason, out):
     """Stop a worker Orca runs in bypass (or cannot show us), park its ticket and pause the factory."""
-    stopped = stop(entry)
+    stopped = stop(state, entry, out)
     move(entry, "needs-you", reason)
     state["mode"] = "paused"
     out.append(f"{ticket} needs you: {reason}; factory paused")
@@ -881,13 +1309,14 @@ def launch(state, entry, ticket, out, started=None):
     """Launch the worker; park the ticket on launch failure or an unallowed bypass launch."""
     try:
         ao_runner = state.get("runner") == "ao"
-        if ao_runner: ao_attach(state, entry, ticket["id"])  # AO makes the worktree; its session waits for the brief
+        if ao_runner: ao_attach(state, entry, ticket["id"], out)  # AO makes the worktree; its session waits for the brief
         reason = climb_baseline(state, entry) if ticket["id"] == CLIMB else None
         if reason:
             move(entry, "needs-you", reason)
             out.append(f"{ticket['id']} needs you: {reason}")
             return
-        brief = review_brief(state, entry) if ticket["id"] == REVIEW else worker_brief(state, ticket, entry["worktree"])
+        brief = review_brief(state, entry, out) if ticket["id"] == REVIEW else worker_brief(state, ticket, entry["worktree"],
+                                                                                              entry.get("findings"))
         if ao_runner: ao_send(entry["worker_handle"], brief)
         else: entry["worker_handle"] = launch_worker(entry["worktree"], brief)
     except ValueError as error:
@@ -912,11 +1341,11 @@ def relaunch(state, entry, ticket, out):
         if state.get("runner") != "ao": add_worktree(state, entry, ticket["id"])
         del entry["leftover"]
     try:
-        if state.get("runner") == "ao": ao_attach(state, entry, ticket["id"])  # restore its session, or a new one
+        if state.get("runner") == "ao": ao_attach(state, entry, ticket["id"], out)  # restore its session, or a new one
         counters(entry["worktree"], reset=True)
-    except (OSError, ValueError):  # nothing to relaunch into
+    except (OSError, ValueError) as error:  # nothing to relaunch into
         move(entry, "needs-you", "worktree missing")
-        out.append(f"{ticket['id']} needs you: worktree missing")
+        out.append(f"{ticket['id']} needs you: worktree missing ({error})")
         return False
     entry.update(started_at=now(), turns=0, queue_wait_seconds=0, reported=None)  # caps count this run only
     move(entry, "working")
@@ -950,7 +1379,27 @@ def free_room(state, ledger):
     return min(state["concurrency"] - working, state["daily_ticket_cap"] - started_today(state, ledger))
 
 
+def unreadable_tickets(state, ledger):
+    """Tickets this mode would start or wait on, but whose "Blocked by" nobody can read."""
+    if state["mode"] not in ("running", "once"): return []
+    return [t for t in tickets(state["integration_checkout"], state["feature"]) if t["blocked_by"] is None
+            and (ledger[t["id"]]["state"] == "ready" if t["id"] in ledger else t["status"] == "ready-for-agent")]
+
+
+def hold_unreadable(state, ledger, out):
+    """A ticket that would start but for a "Blocked by" nobody can read goes to the person: without an entry it would
+    wait unseen while the feature is called done. Requeued with a readable line, it is a fresh ticket again."""
+    for key, entry in list(ledger.items()):
+        if entry.get("unreadable") and entry["state"] == "ready": del ledger[key]
+    for ticket in unreadable_tickets(state, ledger):
+        key, reason = ticket["id"], f"{unreadable(ticket)}; fix the ticket file, then requeue"
+        if key in ledger: move(ledger[key], "needs-you", reason)
+        else: ledger[key] = {**new_entry(state, key, "needs-you", ""), "reason": reason, "unreadable": True}
+        out.append(f"{key} needs you: {reason}")
+
+
 def start_tickets(state, ledger, out):
+    hold_unreadable(state, ledger, out)
     state["held"] = held(state, ledger)
     mode, room = state["mode"], free_room(state, ledger)
     for ticket in startable(state, ledger):
@@ -1016,7 +1465,7 @@ def enforce_caps(state, ledger, out):
         if not verdict:
             continue
         new, reason = verdict
-        if not stop(entry): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        if not stop(state, entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
         move(entry, new, reason)
         out.append(f"{ticket} {new}: {reason}; {entry['branch']} and its worktree are kept")
 
@@ -1026,7 +1475,9 @@ def update_cards(state, ledger, out):
         card(state, ticket, entry, out)
 
 
-def in_flight(ledger): return any(e["state"] in ("working", "approved") for e in ledger.values())
+def in_flight(ledger):
+    """Work a tick has to look at; `landing` is left only by one that died in a merge."""
+    return any(e["state"] in ("working", "approved") or e.get("landing") for e in ledger.values())
 
 
 def wave_settled(state, ledger, ticket):
@@ -1165,6 +1616,7 @@ def install(args):
         raise ValueError(f"Integration branch {branch!r} does not exist")
     if branch in PROTECTED: raise ValueError(f"The integration branch cannot be {branch}")
     if not tickets(checkout, args.feature): raise ValueError(f"No ticket files in .scratch/{args.feature}/issues/")
+    refuse_bad_plan(checkout, args.feature)
     check_climb(checkout, args.feature)
     if not (checkout / GATES).is_file():
         raise ValueError(f"No gate script at {GATES}. Save and commit this starter, then install again:\n"
@@ -1187,7 +1639,7 @@ def install(args):
         state["relay_handle"] = ensure_relay(state)
     try: state["automation_id"] = register_heartbeat(state)
     except ValueError:
-        if state.get("relay_spawned"): stop({"worker_handle": state["relay_handle"]})
+        if state.get("relay_spawned"): stop(state, {"worker_handle": state["relay_handle"]}, [])
         raise
     save(directory / "state.json", state)
     print(f"Factory installed for {args.feature} on {branch} ({state['mode']})")
@@ -1198,20 +1650,21 @@ def uninstall(args):
     directory = state_dir(args.project)
     with tick_lock(directory) as (state, ledger):
         out = []
-        stop_all(ledger, out, "stopped by uninstall")
+        stop_all(state, ledger, out, "stopped by uninstall")
         update_cards(state, ledger, out)
         try:
             if state["automation_id"]: remove_heartbeat(state["automation_id"])
         except ValueError as error:
             out.append(f"heartbeat not removed ({error}); uninstalling anyway")
-        if state.get("relay_spawned") and not stop({"worker_handle": state["relay_handle"]}):
+        if state.get("relay_spawned") and not stop(state, {"worker_handle": state["relay_handle"]}, out):
             out.append(f"relay {state['relay_handle']} did not stop; {close_hint(state['relay_handle'])}")
         for review in [*state.get("past_reviews", []), state.get("final_review_handle")]:
-            if is_ao(review) and not stop({"worker_handle": review}):
+            if is_ao(review) and not stop(state, {"worker_handle": review}, out):
                 out.append(f"final review {review} did not stop; {close_hint(review)}")
         if state.get("runner") == "ao":
             for feature in [*state.get("done_features", []), state["feature"]]:
-                git("branch", "-D", f"factory/{feature}-final-review", cwd=state["integration_checkout"])
+                # an older version's review branch; -d, so one with work of its own stays
+                git("branch", "-d", f"factory/{feature}-final-review", cwd=state["integration_checkout"])
         kept = directory / f"ledger-{state['feature']}-{datetime.now(timezone.utc):%Y%m%dT%H%M%S}.json"
         save(kept, ledger)  # a new install starts with an empty ledger
         (directory / "ledger.json").unlink(missing_ok=True)
@@ -1274,17 +1727,19 @@ def gate(args):
 def report(args):
     if args.result not in ("approved", "blocked"): raise ValueError("report needs <ticket> approved|blocked")
     directory = state_dir(args.project)
+    tip = lambda entry: git("rev-parse", f"refs/heads/{entry['branch']}", cwd=args.project)
     try:
         with tick_lock(directory, wait=1.0) as (state, ledger):
             entry = ledger.get(args.ticket)
             if not entry or entry["state"] != "working": raise ValueError(f"Ticket {args.ticket} is not working")
-            file_report(entry, args.result, args.reason, args.slowed_by)
+            file_report(entry, args.result, args.reason, args.slowed_by, tip(entry))
             save(directory / "ledger.json", ledger)
     except TimeoutError:  # a tick holds the lock, maybe through a long gate: leave the report for the next one
-        if (load(directory)[1].get(args.ticket) or {}).get("state") != "working":  # also keeps the name a ticket id
+        entry = load(directory)[1].get(args.ticket) or {}
+        if entry.get("state") != "working":  # also keeps the name a ticket id
             raise ValueError(f"Ticket {args.ticket} is not working") from None
         save(report_file(directory, args.ticket),
-             {"result": args.result, "reason": args.reason, "slowed_by": args.slowed_by})
+             {"result": args.result, "reason": args.reason, "slowed_by": args.slowed_by, "tip": tip(entry)})
     spawn_tick(directory) if args.detach else tick(directory)
 
 
@@ -1309,7 +1764,7 @@ def approve(args):
             raise ValueError(f"Ticket {args.ticket} was not approved by its worker; requeue it instead")
         out = []
         try:
-            merged = land(state, args.ticket, entry, out)
+            merged = land(state, ledger, args.ticket, entry, out, accepted=entry.get("refused"))
         finally:
             update_cards(state, ledger, out)
             save(directory / "ledger.json", ledger)
@@ -1332,7 +1787,8 @@ def precheck(args):
     state, ledger = load(state_dir(args.project))
     if any(e["state"] == "working" for e in ledger.values()): return 0  # supervise them in any mode
     work = (in_flight(ledger) or (free_room(state, ledger) > 0 and startable(state, ledger))
-            or climb_due(state, ledger) or review_due(state, ledger) or reviewed(state, ledger))
+            or climb_due(state, ledger) or review_due(state, ledger) or reviewed(state, ledger)
+            or unreadable_tickets(state, ledger))
     return 0 if state["mode"] != "paused" and work else 1
 
 
@@ -1347,10 +1803,24 @@ def queue(args):
                 raise ValueError(f"{name} is already in this factory")
             if not tickets(state["integration_checkout"], name):
                 raise ValueError(f"No ticket files in .scratch/{name}/issues/ on {state['integration_branch']}")
+            refuse_bad_plan(state["integration_checkout"], name)
             check_climb(state["integration_checkout"], name)
             state["next_features"] = queued = [*queued, name]
             save(directory / "state.json", state)
     print(f"next: {', '.join(queued) or 'nothing queued'}")
+
+
+def plan(args):
+    """Check a feature's tickets and print them by wave; needs no installed factory."""
+    checkout, feature = find_project(args.project), args.ticket or args.feature
+    found = {t["id"]: t for t in tickets(checkout, feature)} if feature else {}
+    if not found: raise ValueError(f"No ticket files in .scratch/{feature}/issues/")
+    waves, problems = check_plan(checkout, feature)
+    print(f"{len(found)} tickets, {len(waves)} waves, widest {max(map(len, waves), default=0)}")
+    for number, wave in enumerate(waves, 1):
+        print(f"wave {number}: " + " ".join(f"T{i}" for i in wave))
+    print("\n".join(f"PROBLEM {p}" for p in problems) or "PLAN: OK")
+    return 1 if problems else 0
 
 
 def set_setting(args):
@@ -1382,7 +1852,7 @@ def pause(args):
         return
     with tick_lock(directory) as (state, ledger):
         out = []
-        stop_all(ledger, out, "stopped by pause --now")
+        stop_all(state, ledger, out, "stopped by pause --now")
         update_cards(state, ledger, out)
         state["mode"] = "paused"
         save(directory / "ledger.json", ledger)
@@ -1390,12 +1860,12 @@ def pause(args):
     print("\n".join([*out, "factory paused"]))
 
 
-def stop_all(ledger, out, reason):
+def stop_all(state, ledger, out, reason):
     """Stop every working worker; its ticket is interrupted and keeps its branch and worktree."""
     for ticket, entry in ledger.items():
         if entry["state"] != "working":
             continue
-        if not stop(entry): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
+        if not stop(state, entry, out): out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
         move(entry, "interrupted", reason)
         out.append(f"interrupted {ticket}; {entry['branch']} and its worktree are kept")
 
@@ -1410,8 +1880,8 @@ def go(args, mode):
 def add_parser(sub):
     f = sub.add_parser("factory", help="Unattended per-ticket builds through Orca or AO")
     f.add_argument("action", choices=("install", "uninstall", "status", "set", "tick", "gate", "report", "precheck",
-                                      "pause", "resume", "cycle", "approve", "requeue", "queue"))
-    f.add_argument("ticket", nargs="?", help="the ticket id, set's setting, or queue's feature")
+                                      "pause", "resume", "cycle", "approve", "requeue", "queue", "plan"))
+    f.add_argument("ticket", nargs="?", help="the ticket id, set's setting, or queue's or plan's feature")
     f.add_argument("result", nargs="?", help="report: approved|blocked; set: the value")
     f.add_argument("--project", default="."); f.add_argument("--feature")
     f.add_argument("--integration-branch", help="Default: the branch checked out in the project")
@@ -1432,5 +1902,5 @@ def run(args):
                "report": report, "precheck": precheck,
                "tick": lambda a: (spawn_tick if a.detach else tick)(state_dir(a.project)),
                "pause": pause, "resume": lambda a: go(a, "running"), "cycle": lambda a: go(a, "once"),
-               "approve": approve, "requeue": requeue, "queue": queue}
+               "approve": approve, "requeue": requeue, "queue": queue, "plan": plan}
     return actions[args.action](args) or 0

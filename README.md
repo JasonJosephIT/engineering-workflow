@@ -1,6 +1,6 @@
 # Engineering workflow
 
-One versioned process for Claude Code, Codex, Gemini CLI and Antigravity. Version **0.10.0**.
+One versioned process for Claude Code, Codex, Gemini CLI and Antigravity. Version **0.11.0**.
 Matt Pocock planning/TDD/review + personal SDD + Ponytail, with Claude Guard,
 portable Autopilot and docs-health. Optional Headroom startup support. No Runpod,
 entertainment, or required TypeSafe dependency.
@@ -11,9 +11,9 @@ Requires Git, Python **3.11+**, and access to this private repository. Clone a
 release, verify it, explicitly select the platform, then install:
 
 ```sh
-git clone --branch v0.10.0 https://github.com/JasonJosephIT/engineering-workflow.git
+git clone --branch v0.11.0 https://github.com/JasonJosephIT/engineering-workflow.git
 cd engineering-workflow
-python3 -B workflow.py verify --expected 0.10.0
+python3 -B workflow.py verify --expected 0.11.0
 python3 -B workflow.py install --scope user --platform codex --dry-run
 python3 -B workflow.py install --scope user --platform codex
 ```
@@ -23,7 +23,7 @@ login and no repository access. This needs Node 18+ and Python 3.11+. Run any
 `workflow.py` command through `ares-workflow`:
 
 ```sh
-npx ares-workflow verify --expected 0.10.0
+npx ares-workflow verify --expected 0.11.0
 npx ares-workflow install --scope user --platform codex
 ```
 
@@ -163,7 +163,28 @@ reach. Use --allow-bypass only for repos and machines you trust the agent with.
 python3 -B workflow.py factory install --feature NAME [--runner orca|ao] [--integration-branch BRANCH] [--paused] [--allow-bypass]
 python3 -B workflow.py factory status | set SETTING VALUE | pause [--now] | resume
 python3 -B workflow.py factory cycle | approve TICKET | requeue TICKET | queue [FEATURE] | uninstall
+python3 -B workflow.py factory plan FEATURE   # check the tickets and print the waves; needs no install
 ```
+
+**Plans, areas, proof and review.** Ticket files are `NN-slug.md`, or `NNN-slug.md` in a plan of 100 or more.
+`factory plan` (also run by `install` and `queue`) refuses unknown blockers, tickets that block each other, reused
+numbers and files it would never build. `**Blocked by:**` is `none`, or numbers split by commas (`02, 03-slug (a
+remark)`); a ticket whose line says anything else never starts and waits for you. Two optional files on the integration branch add checks before a merge:
+
+- `.engineering-workflow/factory-rules.json`:
+  `{"areas": {"chat": ["src/chat/**", "tests/chat/**"]}, "max_lines": 400, "proof": true}`.
+  With `areas`, a ticket names one (`**Area:** chat`) and merges only changes inside it. `max_lines` caps changed lines
+  outside tests, and a binary file there waits for you. With `proof`, a ticket has ``**Proof:** `command` `` or `none (reason)`; the factory runs it on the
+  old code plus the ticket's tests (it must fail), then on the commit about to merge (it must pass), and keeps both
+  outputs in `proofs/`. A ticket that breaks a rule waits for you; `factory approve` is the exception.
+- `.engineering-workflow/review.sh` (starter: `skills/factory/review.sh`): a reviewer the factory starts itself,
+  read-only, on the exact commit about to merge. Findings go back to the worker once and the fix is reviewed again; a
+  second refusal waits for you. `factory approve` accepts the findings of that commit only. A high-radius ticket is
+  reviewed after you approve it.
+
+After a merge the ticket's worktree goes, with the files that git ignores in it. Uncommitted work keeps the worktree, and
+the commit a worktree is on, when no branch has it, gets one named `factory/FEATURE-NN-left-COMMIT`. Commits the worker
+itself moved away from (amended, reset, switched away) are not kept.
 
 **Climb, then the next feature.** A feature may commit `.scratch/<feature>/climb.md`
 with `**Status:** ready-for-agent` (approved with the tickets), a `**Blast radius:**`

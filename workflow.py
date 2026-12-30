@@ -90,7 +90,7 @@ def managed_link(path, target, posix):
 
 
 def git(*args, cwd=None, timeout=20):
-    result = subprocess.run(["git", *args], cwd=cwd, text=True,
+    result = subprocess.run(["git", *args], cwd=cwd, encoding="utf-8", errors="replace",  # a file name can be any bytes
                             capture_output=True, timeout=timeout)
     return result.stdout.strip() if result.returncode == 0 else None
 
