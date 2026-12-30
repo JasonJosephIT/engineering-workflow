@@ -746,12 +746,17 @@ def swap_files(checkout, old, new):
     return git("read-tree", "-m", "-u", old, new, cwd=checkout, timeout=300) is not None
 
 
+def set_branch(checkout, branch, old, new):
+    """Point `branch` at `new`, only from `old`. --no-deref: a branch made a symbolic ref to main must not move main."""
+    return git("update-ref", "--no-deref", "-m", "factory", f"refs/heads/{branch}", new, old, cwd=checkout) is not None
+
+
 def move_branch(checkout, branch, old, new):
     """Move `branch` from `old` to `new` with the files of the checkout it is on: True when done, False when the branch
     was not at `old`, None when local changes are in the way. The branch moves by name: git merge and git reset move
     whatever is checked out, and an agent or a person can switch that at any moment, to main too."""
     if not swap_files(checkout, old, new): return None
-    moved = git("update-ref", "-m", "factory", f"refs/heads/{branch}", new, old, cwd=checkout) is not None
+    moved = set_branch(checkout, branch, old, new)
     if not (moved and git("branch", "--show-current", cwd=checkout) == branch):  # these files are not its branch's
         staged = set(changed_paths(checkout, "--cached", "HEAD") or [])
         if staged & set(changed_paths(checkout, old, new) or []): swap_files(checkout, new, old)  # else someone committed them
@@ -1060,6 +1065,16 @@ def undo_landing(state, entry):
         swap_files(checkout, made, base)
 
 
+def keep_loose_commits(worktree, branch):
+    """A branch for commits on a detached HEAD, which would be lost with the worktree or a checkout; its name, or None."""
+    head = git("rev-parse", "HEAD", cwd=worktree)
+    if not head or git("branch", "--show-current", cwd=worktree) or git("for-each-ref", "--contains", head, "refs/heads", cwd=worktree):
+        return None
+    name = f"{branch}-left-{head[:10]}"
+    git("branch", name, head, cwd=worktree)
+    return name
+
+
 def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
     """Gate, review, then merge; a failure or a reason from `hold()` leaves the ticket in needs-you, except that
     the first review with findings sends it back to its worker once. `accepted` is a refused commit whose findings
@@ -1087,11 +1102,16 @@ def land(state, ledger, ticket, entry, out, hold=None, accepted=None):
     persist()  # before the cleanup: an "approved" entry without its worktree could never be checked again
     if not review and git("rev-parse", f"refs/heads/{entry['branch']}", cwd=state["integration_checkout"]) != entry["tip"]:
         out.append(f"{ticket}: later commits on {entry['branch']} did not merge; the branch is kept")
+    there = Path(entry["worktree"]).is_dir()
+    if there and (kept := keep_loose_commits(entry["worktree"], entry["branch"])):
+        out.append(f"{ticket}: commits that were on no branch are kept on {kept}")
+    # a review's own branch is throwaway; anything its worktree holds on another branch is not
+    disposable = review and there and git("branch", "--show-current", cwd=entry["worktree"]) == entry["branch"]
     card(state, ticket, entry, out)  # before the worktree, and with it the Orca card, goes away
     if state.get("runner") == "ao" and not stop(entry):
         out.append(f"worker {entry['worker_handle']} did not stop; {close_hint(entry['worker_handle'])}")
     try:  # without --force: work a worker left after its report is kept, not deleted
-        if (git("worktree", "remove", *(["--force"] if review else []), entry["worktree"], cwd=state["integration_checkout"],
+        if (git("worktree", "remove", *(["--force"] if disposable else []), entry["worktree"], cwd=state["integration_checkout"],
                 timeout=300) is None and Path(entry["worktree"]).exists()):
             out.append(f"worktree for {ticket} kept, it has changes that did not merge: {entry['worktree']}")
     except subprocess.TimeoutExpired: out.append(f"worktree for {ticket} not removed: git timed out")
@@ -1145,12 +1165,18 @@ def worker_brief(state, ticket, worktree, findings=None):
 def review_brief(state, entry):
     """The reviewer's prompt, pinned to the commit its worktree is at: the next feature may merge on top meanwhile."""
     worktree = entry["worktree"]
-    try:  # a requeued review sees the fixes; its branch is throwaway, so whatever the last reviewer left goes. By name:
-        # a reviewer that checked out main must not get main moved
-        tip = (git("checkout", "--force", "-B", entry["branch"], state["integration_branch"], cwd=worktree, timeout=300) is not None
-               and git("rev-parse", "HEAD", cwd=worktree))
-    except subprocess.TimeoutExpired: tip = None
-    if not tip: raise ValueError(f"could not bring the review worktree to {state['integration_branch']}")
+    branch, on = entry["branch"], lambda: git("branch", "--show-current", cwd=worktree)
+    try:  # a requeued review sees the fixes; its branch is throwaway, so whatever the last reviewer left on it goes
+        if on() != branch:  # what it holds of another branch is not throwaway
+            if git("status", "--porcelain", cwd=worktree) != "":
+                raise ValueError(f"{worktree} is not on {branch} and has changes; commit or discard them, then requeue")
+            keep_loose_commits(worktree, branch)
+            git("checkout", "-q", branch, cwd=worktree, timeout=300)
+        own, tip = (git("rev-parse", f"refs/heads/{name}", cwd=worktree) for name in (branch, state["integration_branch"]))
+        ready = (on() == branch and tip and git("read-tree", "--reset", "-u", tip, cwd=worktree, timeout=300) is not None
+                 and set_branch(worktree, branch, own, tip))
+    except subprocess.TimeoutExpired: ready = False
+    if not ready: raise ValueError(f"could not bring the review worktree to {state['integration_branch']}")
     return (f"Use the aew-factory skill (final review brief) for {state['feature']} on {state['integration_branch']} "
             f"up to commit {tip}; write findings to {review_file(state)}. "
             f"Gate: {workflow_command('gate', '--ticket', REVIEW, '--project', worktree)}. "

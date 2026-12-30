@@ -2117,6 +2117,46 @@ sys.exit(code)
         self.assertEqual((self.git('rev-parse', 'main'), self.git('branch', '--show-current', cwd=tree)), (before, 'factory/demo-review'))
         self.assertEqual(self.git('rev-parse', 'HEAD', cwd=tree), self.git('rev-parse', 'build/demo'))
 
+    def test_a_ticket_branch_that_points_at_main_is_held_and_main_stays(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick')
+        self.git('branch', '-f', 'main', 'build/demo')  # where the ticket started
+        self.git('symbolic-ref', 'refs/heads/factory/demo-01', 'refs/heads/main')
+        self.build(); self.advance_integration(); before = self.git('rev-parse', 'main'); self.approve()
+        self.assertEqual((self.ledger()['01']['state'], self.git('rev-parse', 'main')), ('needs-you', before))
+
+    def test_a_review_branch_that_points_at_main_is_held_and_main_stays(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        self.cli('report', 'review', 'blocked', '--reason', 'x', project=self.state_dir / 'worktrees' / 'demo-review')
+        before = self.git('rev-parse', 'main')
+        self.git('symbolic-ref', 'refs/heads/factory/demo-review', 'refs/heads/main')
+        self.cli('requeue', 'review'); self.cli('tick')
+        self.assertEqual((self.ledger()['review']['state'], self.git('rev-parse', 'main')), ('needs-you', before))
+
+    def test_a_commit_on_no_branch_is_kept_when_its_worktree_goes(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build()
+        tree = str(self.worktree)
+        self.git_that(['diff'], self.project, f"git('switch', '-q', '--detach', cwd={tree!r}); open({tree + '/late.txt'!r}, 'w').write('late'); "
+                                              f"git('add', '-A', cwd={tree!r}); git('commit', '-qm', 'late', cwd={tree!r})")
+        self.armed(); out = self.approve().stdout
+        self.assertEqual(self.ledger()['01']['state'], 'merged')
+        kept = self.git('for-each-ref', '--format=%(refname:short)', 'refs/heads/factory/demo-01-left-*')
+        self.assertIn(kept, out); self.assertEqual(self.git('show', f'{kept}:late.txt'), 'late')
+
+    def test_work_in_a_review_worktree_that_left_its_branch_is_kept(self):
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.build(); self.approve()
+        tree = self.state_dir / 'worktrees' / 'demo-review'
+        self.cli('report', 'review', 'blocked', '--reason', 'x', project=tree)
+        self.git('checkout', '-q', 'main', cwd=tree); (tree / 'README.md').write_text('my edit\n')
+        self.cli('requeue', 'review'); self.cli('tick')
+        entry = self.ledger()['review']
+        self.assertEqual((entry['state'], (tree / 'README.md').read_text()), ('needs-you', 'my edit\n'))
+        self.assertIn('is not on factory/demo-review and has changes', entry['reason'])
+        self.git('checkout', '-q', '--', 'README.md', cwd=tree); self.cli('requeue', 'review'); self.cli('tick')
+        self.assertEqual(self.ledger()['review']['state'], 'working')
+        self.git('checkout', '-q', 'main', cwd=tree); (tree / 'notes.txt').write_text('mine\n')
+        self.cli('report', 'review', 'approved', '--slowed-by', 'nothing', project=tree)
+        self.assertEqual((self.ledger()['review']['state'], (tree / 'notes.txt').read_text()), ('merged', 'mine\n'))
+
     def test_the_factory_never_moves_whatever_branch_happens_to_be_checked_out(self):
         source = (ROOT / 'factory.py').read_text(encoding='utf-8')
         self.assertEqual([c for c in ('merge', 'reset', 'commit', 'pull', 'rebase', 'cherry-pick') if f'git("{c}"' in source], [])
