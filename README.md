@@ -183,7 +183,8 @@ remark)`); a ticket whose line says anything else never starts and waits for you
   reviewed after you approve it.
 
 After a merge the ticket's worktree goes, with the files that git ignores in it. Uncommitted work keeps the worktree, and
-commits on no branch get one named `factory/FEATURE-NN-left-COMMIT`.
+the commit a worktree is on, when no branch has it, gets one named `factory/FEATURE-NN-left-COMMIT`. Commits the worker
+itself moved away from (amended, reset, switched away) are not kept.
 
 **Climb, then the next feature.** A feature may commit `.scratch/<feature>/climb.md`
 with `**Status:** ready-for-agent` (approved with the tickets), a `**Blast radius:**`

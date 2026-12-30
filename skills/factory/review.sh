@@ -6,7 +6,7 @@
 set -euo pipefail
 ticket=$1 base=$2 tip=$3 proof=$4 code=$5
 in=$(mktemp -d); trap 'rm -rf "$in"' EXIT
-git diff "$base" "$tip" > "$in/change.diff"
+git diff --ignore-submodules=none "$base" "$tip" > "$in/change.diff"
 cp "$ticket" "$in/ticket.md"
 if [ -f "$proof" ]; then cp "$proof" "$in/proof.txt"; fi
 dir=$(cygpath -m "$in" 2>/dev/null || echo "$in")

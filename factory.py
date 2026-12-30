@@ -5,7 +5,7 @@ import fcntl
 import graphlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import plistlib
 import re
 import secrets
@@ -42,6 +42,9 @@ REVIEW = "review"  # the ledger id of the feature's final review, run last; it m
 WORKTREES = (STATE, "factory", "worktrees")
 CONTROL_DIRS = {".engineering-workflow", ".claude", ".codex", ".agents", ".gemini"}
 CONTROL_FILES = {"claude.md", "agents.md", "gemini.md", ".gitignore", ".gitattributes", ".gitmodules"}  # in lower case: macOS and Windows ignore it
+
+
+SUBMODULES = "--ignore-submodules=none"  # .gitmodules can tell git diff and git status to leave a submodule's changes out
 
 
 def now(): return datetime.now(timezone.utc).isoformat()
@@ -112,7 +115,7 @@ def worker_alive(handle):
 
 def stop_worker(handle):
     if is_ao(handle):
-        try: ao("session", "kill", handle[3:], reply=False, timeout=300)  # the real one takes a minute
+        try: ao("session", "kill", handle[3:], reply=False, timeout=300)  # it cleans up a worktree too
         except ValueError: pass  # one that has already ended cannot be killed; whether it lives is what counts
         return not worker_alive(handle)
     orca("terminal", "close", "--terminal", handle, check=False)  # reports ok:false even when it worked
@@ -490,7 +493,9 @@ def blockers(path, fields):
     """The ticket ids in "Blocked by": NN or NN-slug, split by commas, with remarks in parentheses. None when the
     line says anything else: a blocker that is dropped starts its ticket too early."""
     whole = path.read_text(encoding="utf-8")
-    text, lines = fields.get("Blocked by"), list(re.finditer(r"(?im)^\W*blocked by\W*?(?::|$)", whole))
+    # the label: in bold or a heading, or before a colon, the end of its line or a ticket number; not in a sentence
+    text, lines = fields.get("Blocked by"), list(re.finditer(
+        r"(?im)^[\W_]*?(?:(?:#[ \t]*|[*_`])blocked by\b|blocked by(?:[\W_]*?(?::|$)|[^\w\n]+T?\d{2,4}\b))", whole))
     if text is None: return None if lines else []  # a heading, a list under the line or another spelling
     if len(lines) != 1: return None  # only the first line would count
     below = "".join(whole[lines[0].end():].split("\n", 1)[1:])
@@ -852,7 +857,7 @@ def climb_baseline(state, entry):
 
 def changed_paths(checkout, *args):
     """The paths a git diff names, exactly as they are (no quoting) and with both ends of a move; None when git fails."""
-    listed = git("diff", "--name-status", "-z", "--no-renames", *args, cwd=checkout)
+    listed = git("diff", SUBMODULES, "--name-status", "-z", "--no-renames", *args, cwd=checkout)
     return None if listed is None else listed.split("\0")[1::2]
 
 
@@ -897,7 +902,7 @@ def gate_ticket(state, entry, persist):
     if len(entry.get("checking") or []) == 2 and head == entry["checking"][0] and head != entry["checking"][1]:
         if changed_paths(worktree, "--cached", entry["checking"][1]) == []:  # a tick died in this join, files first
             swap_files(worktree, entry["checking"][1], head)
-    if git("status", "--porcelain", cwd=worktree) != "":
+    if git("status", SUBMODULES, "--porcelain", cwd=worktree) != "":
         return "uncommitted changes in the worktree"
     if git("branch", "--show-current", cwd=worktree) != entry["branch"]:  # the gate would test a tree that never merges
         return f"worktree is not on {entry['branch']}"
@@ -920,7 +925,7 @@ def gate_ticket(state, entry, persist):
     record_gate(entry, waited, ran)
     if passed:  # the gate ran in the worker's own tree: it vouches for the commit only if the tree still is that commit
         if git("rev-parse", "HEAD", cwd=worktree) != entry["tip"]: return MOVED
-        changed = git("status", "--porcelain", cwd=worktree)
+        changed = git("status", SUBMODULES, "--porcelain", cwd=worktree)
         if changed is None: return "could not check the worktree after its gate"
         return f"files changed while the gate ran: {', '.join(row[2:].strip() for row in changed.splitlines()[:3])}" if changed else None
     return "gate timed out on the ticket branch" if "GATES: FAIL timeout" in output else "gates failed on the ticket branch"
@@ -949,7 +954,7 @@ def slice_hold(state, ticket, entry):
         if outside is None: return "could not list the ticket's changes"
         if outside: return f"changes files outside its area {ticket['area']}: {', '.join(outside[:3])}"
     if rules.get("max_lines"):
-        rows = git("diff", "--numstat", "--no-renames", *span, "--", *but(rules.get("tests", TEST_GLOBS)), cwd=checkout)
+        rows = git("diff", SUBMODULES, "--numstat", "--no-renames", *span, "--", *but(rules.get("tests", TEST_GLOBS)), cwd=checkout)
         if rows is None: return "could not count the ticket's changes"
         rows = [row.split("\t") for row in rows.splitlines()]
         binary = [name for added, _, name in rows if added == "-"]
@@ -1038,14 +1043,24 @@ def integration_checkout(state):
 
 
 def in_the_way(checkout, base, made):
-    """The merge's files that have local changes (staged or not) or an untracked file of that name in the checkout."""
+    """The merge's files that have local changes (staged or not) or an untracked or ignored file in their place in the
+    checkout: one of that name, a folder with files where a file goes, or a file where a folder goes."""
     changed = changed_paths(checkout, base, made)
-    rows = git("status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal", "--ignored", cwd=checkout, timeout=300)
+    rows = git("status", SUBMODULES, "--porcelain=v2", "-z", "--no-renames", "--untracked-files=normal", "--ignored",
+               cwd=checkout, timeout=300)
     if changed is None or rows is None: return ["git could not list them"]
     # "? path", "! path", or fields and then the path; a folder of untracked files is one row that ends in /
-    local = {row[2:] if row[0] in "?!" else row.split(" ", 10 if row[0] == "u" else 8)[-1] for row in rows.split("\0") if row}
-    folders = tuple(path for path in local if path.endswith("/"))
-    return [p for p in changed if p in local or p.startswith(folders) and os.path.lexists(Path(checkout) / p)]
+    # in lower case: macOS and Windows ignore it
+    local = {(row[2:] if row[0] in "?!" else row.split(" ", 10 if row[0] == "u" else 8)[-1]).lower() for row in rows.split("\0") if row}
+
+    def taken(path):
+        name, above = path.lower(), [parent.as_posix() for parent in PurePosixPath(path).parents][:-1]
+        if name in local or any(p.startswith(name + "/") for p in local) or any(p.lower() in local for p in above): return True
+        if not any(p.lower() + "/" in local for p in above): return False
+        # inside a folder of untracked files: only what really is there counts
+        return os.path.lexists(Path(checkout) / path) or any(
+            os.path.lexists(there := Path(checkout) / p) and (there.is_symlink() or not there.is_dir()) for p in above)
+    return [p for p in changed if taken(p)]
 
 
 def merge_ticket(state, entry, persist):
@@ -1221,7 +1236,7 @@ def review_brief(state, entry, out):
     branch, on = entry["branch"], lambda: git("branch", "--show-current", cwd=worktree)
     try:  # a requeued review sees the fixes; its branch is throwaway, so whatever the last reviewer left on it goes
         if on() != branch:  # what it holds of another branch is not throwaway
-            if git("status", "--porcelain", cwd=worktree) != "":
+            if git("status", SUBMODULES, "--porcelain", cwd=worktree) != "":
                 raise ValueError(f"{worktree} is not on {branch} and has changes; commit or discard them, then requeue")
             keep_loose_commits(worktree, worktree, branch, out)
             git("checkout", "-q", branch, cwd=worktree, timeout=300)

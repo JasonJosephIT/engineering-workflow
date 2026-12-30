@@ -1857,11 +1857,12 @@ class FactoryTests(unittest.TestCase):
                       '**Blocked by:** none\n**Blocked by:** 01\n', '**Blocked by:** 01\n  - 01\n',
                       '**Blocked by:** none,\nand 01\n', '**Blocked by:** 01\n\n- 01: the first\n',
                       '**Blocked by:** 01\n#01\n', '**Blocked by:** 01\n\n- [ ] 01\n', '**Blocked by:** 01\n\n1. 01 first\n',
-                      '**Blocked by:** 01\n\n* `01`\n', '**Blocked by:** none\n\n01, 01\n'):
+                      '**Blocked by:** 01\n\n* `01`\n', '**Blocked by:** none\n\n01, 01\n', '**Blocked by** 01\n',
+                      '## Blocked by 01\n', '**Blocked by** the first one\n', 'Blocked by 01\n', '- blocked by #01\n'):
             with self.subTest(block):
                 path.write_text(TICKET.replace('**Blocked by:** None (can start immediately)\n', block))
                 self.assertIn('PROBLEM 02: cannot read Blocked by', self.cli('plan', 'demo', ok=False).stdout)
-        for after in ('**Area:** x\n', '\n- [ ] It works\n', '\n- [ ] 404 page shows\n', '\n## What\n', '# 02\n', ''):  # the next thing in the file, not more blockers
+        for after in ('**Area:** x\n', '\n- [ ] It works\n', '\n- [ ] 404 page shows\n', '\n## What\n', '\n- blocked by a slow login, 01 fixes it\n', '# 02\n', ''):  # the next thing in the file, not more blockers
             with self.subTest(after):
                 path.write_text('**Status:** ready-for-agent\n**Blocked by:** 01\n' + after)
                 self.assertIn('PLAN: OK', self.cli('plan', 'demo').stdout)
@@ -2060,6 +2061,37 @@ sys.exit(code)
         self.git('checkout', '-q', '--', 'README.md'); (self.project / 'notes.txt').write_text('mine\n')  # not in the way
         self.cli('approve', '01')
         self.assertEqual(self.git('status', '--porcelain'), '?? notes.txt')
+
+    def test_ignored_files_in_the_way_of_a_merge_are_kept(self):
+        (self.project / '.gitignore').write_text('tmp/\ncache\n'); self.git('add', '-A'); self.git('commit', '-qm', 'ignore')
+        (self.project / 'tmp' / 'deep').mkdir(parents=True); self.cli('install', '--feature', 'demo'); self.cli('tick')
+        for mine, theirs in (('tmp/data', 'tmp'), ('cache', 'cache/x'), ('tmp/deep/a', 'tmp/deep/a/b')):
+            with self.subTest(theirs):
+                (self.project / mine).write_text('mine')
+                self.git('reset', '-q', '--hard', 'build/demo', cwd=self.worktree)
+                (self.worktree / theirs).parent.mkdir(parents=True, exist_ok=True); (self.worktree / theirs).write_text('ticket')
+                self.git('add', '-f', theirs, cwd=self.worktree); self.git('commit', '-qm', 'x', cwd=self.worktree)
+                self.approve() if self.ledger()['01']['state'] == 'working' else self.cli('approve', '01', ok=None)
+                entry = self.ledger()['01']
+                self.assertEqual((entry['state'], entry['reason']),
+                                 ('needs-you', f'local changes in the integration checkout are in the way: {theirs}'))
+                self.assertEqual((self.project / mine).read_text(), 'mine'); (self.project / mine).unlink()
+
+    def submodule(self, cwd, commit):
+        self.git('update-index', '--add', '--cacheinfo', f'160000,{commit * 40},vendor', cwd=cwd)
+        self.git('commit', '-qm', 'vendor', cwd=cwd)
+
+    def test_a_submodule_that_says_it_must_be_ignored_is_seen(self):
+        self.rules(areas={'chat': ['chat/**']}); self.ticket_header('**Area:** chat')
+        (self.project / '.gitmodules').write_text('[submodule "vendor"]\n\tpath = vendor\n\turl = ./x\n\tignore = all\n')
+        self.git('add', '-A'); self.submodule(self.project, 'a')
+        self.cli('install', '--feature', 'demo'); self.cli('tick'); self.submodule(self.worktree, 'b'); self.approve()
+        self.assertEqual(self.ledger()['01']['reason'], 'changes files outside its area chat: vendor')
+        agy = self.fakebin / 'agy'  # and the reviewer is shown it
+        agy.write_text('#!/bin/sh\nwhile [ "$1" != --add-dir ]; do shift; done; cat "$2/change.diff"\n'); agy.chmod(0o755)
+        shown = subprocess.run(['bash', str(ROOT / 'skills' / 'factory' / 'review.sh'), 'README.md', 'build/demo', 'factory/demo-01', 'none', 'x'],
+                               cwd=self.worktree, env=self.env, capture_output=True, text=True)
+        self.assertIn('+Subproject commit ' + 'b' * 40, shown.stdout, shown.stderr)
 
     def test_staged_work_survives_a_merge_that_does_not_land(self):
         self.gate_script('case "$PWD" in *worktrees*) cd "$(dirname "$0")/.."; git update-ref refs/heads/build/demo '
